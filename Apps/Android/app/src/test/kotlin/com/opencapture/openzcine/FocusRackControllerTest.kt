@@ -226,11 +226,30 @@ class FocusRackControllerTest {
             wire.mutateReply = { it.put("modeSwitchPending", true) }
             rack.closePanel()
             assertEquals(true, rack.state.value.recording)
-            assertTrue(rack.state.value.blocksOtherFocus)
+            assertTrue(rack.state.value.blocksOtherFocus())
             wire.mutateReply = {}
             rack.observe(JSONObject().put("recording", false))
             assertEquals(false, rack.state.value.recording)
-            assertFalse(rack.state.value.blocksOtherFocus)
+            assertFalse(rack.state.value.blocksOtherFocus())
+        } finally { rack.close() }
+    }
+
+    @Test fun `only an idle deferred movie restore can yield to confirmed photo focus`() = runTest {
+        val wire = Wire().apply { busy = false; afSettingsRestoring = true; afSettingsPending = true }
+        val rack = FocusRackController(42, TestSharedPreferences(), backgroundScope, wire)
+        try {
+            rack.activate()
+            rack.observe(JSONObject())
+            assertTrue(rack.state.value.blocksOtherFocus(confirmedPhoto = true))
+            wire.mutateReply = { it.put("canYieldToPhotoFocus", true) }
+            rack.observe(JSONObject())
+            val parked = rack.state.value
+            assertTrue(parked.afSettingsPending)
+            assertFalse(parked.blocksOtherFocus(confirmedPhoto = true))
+            assertTrue(parked.blocksOtherFocus(confirmedPhoto = false))
+            assertTrue(parked.copy(active = true).blocksOtherFocus(confirmedPhoto = true))
+            assertTrue(parked.copy(modeSwitchPending = true).blocksOtherFocus(confirmedPhoto = true))
+            assertTrue(parked.copy(reconnectRequired = true).blocksOtherFocus(confirmedPhoto = true))
         } finally { rack.close() }
     }
 
@@ -242,12 +261,12 @@ class FocusRackControllerTest {
         val rack = FocusRackController(42, TestSharedPreferences(), backgroundScope, wire)
         rack.openPanel()
         rack.observe(JSONObject())
-        assertTrue(rack.state.value.blocksOtherFocus)
+        assertTrue(rack.state.value.blocksOtherFocus())
         rack.closePanel()
-        assertTrue(rack.state.value.blocksOtherFocus)
+        assertTrue(rack.state.value.blocksOtherFocus())
         rack.close()
         val replacement = FocusRackController(43, TestSharedPreferences(), backgroundScope, Wire())
-        assertFalse(replacement.state.value.blocksOtherFocus)
+        assertFalse(replacement.state.value.blocksOtherFocus())
         replacement.close()
     }
 
@@ -506,7 +525,7 @@ class FocusRackControllerTest {
         var writes = 0
         val reported = JSONObject().put("sessionID", "camera-owner")
             .put("values", JSONObject().put("mode", "AF-S").put("area", "Auto").put("subject", "Off"))
-            .put("focusIdle", true).put("restorationFocusSettled", false)
+            .put("focusIdle", true).put("focusResult", "UNKNOWN")
         rack.configureAFSettings { change, admitted ->
             assertTrue(admitted())
             assertEquals("mode", change.getString("property"))
@@ -528,13 +547,31 @@ class FocusRackControllerTest {
         val complete = wire.requests.last { it.optString("kind") == "afSettingsComplete" }
         assertEquals("AF-F", complete.getJSONObject("afSettings").getJSONObject("values").getString("mode"))
         assertTrue(complete.getJSONObject("afSettings").getBoolean("focusIdle"))
-        assertFalse(complete.getJSONObject("afSettings").getBoolean("restorationFocusSettled"))
+        assertEquals("UNKNOWN", complete.getJSONObject("afSettings").getString("focusResult"))
         assertFalse(complete.has("afFailure"))
         assertTrue(rack.state.value.afSettingsPending)
         assertTrue(rack.closePanel())
         rack.observe(JSONObject().put("afSettings", reported))
         assertTrue(wire.requests.any { it.optString("kind") == "observe" })
         rack.close()
+    }
+
+    @Test fun `an unsent restore defers but a camera refusal ends the attempt`() = runTest {
+        for (unsent in listOf(true, false)) {
+            val wire = Wire().apply { busy = false }
+            val rack = FocusRackController(42, TestSharedPreferences(), backgroundScope, wire)
+            try {
+                rack.configureAFSettings { _, _ ->
+                    if (unsent) null else throw com.opencapture.opencine.nikon.CameraControlException.CommandRejected
+                }
+                rack.activate()
+                wire.afSettingsChange = JSONObject().put("id", 1).put("restoring", true)
+                rack.observe(JSONObject().put("afSettings", JSONObject().put("movie", true)))
+                testScheduler.runCurrent()
+                assertEquals(unsent, wire.requests.any { it.optString("kind") == "afSettingsDeferred" })
+                assertEquals(!unsent, wire.requests.any { it.optString("kind") == "afSettingsComplete" && it.has("afFailure") })
+            } finally { rack.close() }
+        }
     }
 
     @Test fun `suspended AF writers propagate cancellation and complete with an unconfirmed outcome`() = runTest {

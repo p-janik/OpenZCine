@@ -38,6 +38,13 @@ not optical acceptance.
   lock during a move, and no restart after unlocking.
 - Check automatic AF setup and restoration after close, preserving manual changes and deferring
   restoration while recording or focus movement is active.
+- Stop or lock during preparation, before the first lens command. Confirm the saved
+  marks remain usable when no movement occurred.
+- Press and release power zoom twice quickly. TIMED must wait for the last release
+  and focal length readback.
+- Start TIMED from AF-F, then switch to photo with different AF area and subject choices.
+  After the lens settles, check tap focus, PULL and SEQ. Return to video and confirm only
+  the owned movie settings restore, after a fresh focus result. Repeat with a write pending.
 - Extend coverage to other lens/zoom combinations and USB/Wi-Fi transports.
 
 Camera-free unit and UI tests verify software behavior and layout. They do not replace these

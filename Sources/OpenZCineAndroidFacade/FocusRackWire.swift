@@ -94,7 +94,16 @@ public final class FocusRackWire: @unchecked Sendable {
         let movie: Bool
         var foreground: Bool
         let focusIdle: Bool
-        let restorationFocusSettled: Bool
+        let focusResult: String?
+        private var restorationFocusSettled: Bool {
+            let result: PTPLiveViewFocusInfo.FocusResult =
+                switch focusResult {
+                case "FOCUSED": .focused
+                case "NOT_FOCUSED": .notFocused
+                default: .unknown
+                }
+            return values.permitsRestoration(focusResult: result)
+        }
         let commandsIdle: Bool
         let frameSequence: Int64?
         let focusAfterSequence: Int64?
@@ -375,8 +384,19 @@ public final class FocusRackWire: @unchecked Sendable {
                     guard afLease.pending == change else { return }
                     if let message = request.afFailure {
                         afLease.fail(change, message: message)
-                    } else if let input = afInput, let sessionID = input.sessionID {
-                        afLease.confirm(change, sessionID: sessionID, values: input.values)
+                    } else if let input = request.afSettings ?? afInput,
+                        let sessionID = input.sessionID
+                    {
+                        if input.movie {
+                            afLease.confirm(change, sessionID: sessionID, values: input.values)
+                        } else if change.restoring {
+                            // A photo readback cannot confirm a movie write. Compare again in video.
+                            afLease.deferChange(change)
+                        } else {
+                            afLease.fail(
+                                change,
+                                message: FocusAFSettingsError.unavailable.localizedDescription)
+                        }
                     }
                     afEffectReady = false
                 }
@@ -488,7 +508,7 @@ public final class FocusRackWire: @unchecked Sendable {
                 afFailure = nil
             }
             afInput = input
-            afLease.observe(input.values)
+            afLease.observe(input.values, movie: input.movie)
         }
 
         private func requestSettings() throws {
@@ -554,7 +574,7 @@ public final class FocusRackWire: @unchecked Sendable {
                         mode: safety.focusMode, area: safety.focusArea,
                         subject: safety.focusSubject)
                     guard safety.movieMode, values == input.values else {
-                        afLease.observe(values)
+                        afLease.observe(values, movie: safety.movieMode)
                         return nil
                     }
                     let change = afLease.nextChange(input.observation(rack: current, ready: true))
@@ -616,6 +636,7 @@ public final class FocusRackWire: @unchecked Sendable {
                     let afSettingsExpectedValues: FocusAFSettingsValues?
                     let afSettingsPending: Bool
                     let afSettingsRestoring: Bool
+                    let canYieldToPhotoFocus: Bool
                     let afSettingsReady: Bool
                     let afSettingsFailure: String?
                 }
@@ -650,6 +671,7 @@ public final class FocusRackWire: @unchecked Sendable {
                             afSettingsExpectedValues: afEffectReady ? afInput?.values : nil,
                             afSettingsPending: afSetupRequested || afLease.needsService,
                             afSettingsRestoring: afLease.restoring,
+                            canYieldToPhotoFocus: !afSetupRequested && afLease.canYieldToPhotoFocus,
                             afSettingsReady: afSetupReady,
                             afSettingsFailure: afFailure ?? afLease.failure
                         ))

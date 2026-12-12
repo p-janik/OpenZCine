@@ -230,7 +230,7 @@ private struct RackFakeRead: Sendable {
 
 private final class RackFakeCamera: @unchecked Sendable {
     private let lock = NSLock()
-    private let prepareCondition = NSCondition()
+    private var nextPrepare: (@Sendable (Int64) -> Bool)?
     private var instant = 0.0
     private var reads = 0
     private var drives: [RackFakeDrive] = []
@@ -239,8 +239,6 @@ private final class RackFakeCamera: @unchecked Sendable {
     private var stops: [Int64] = []
     private var continuation: CheckedContinuation<NikonFocusRackDriveOutcome, Never>?
     private var hold = false
-    private var blocksPrepare = false
-    private var insidePrepare = false
     private var safetyLatency = 0.0
     private var safetyFailure = false
     private var reportedFocusArea = "Single-point AF"
@@ -261,7 +259,7 @@ private final class RackFakeCamera: @unchecked Sendable {
     var isSleeping: Bool { lock.withLock { sleepContinuation != nil } }
     var pendingSleepSeconds: Double { lock.withLock { pendingSleep } }
     var isReadingSafety: Bool { lock.withLock { safetyContinuation != nil } }
-    var isPreparing: Bool { prepareCondition.withLock { insidePrepare } }
+    func wasStopped(_ runID: Int64) -> Bool { lock.withLock { stops.contains(runID) } }
 
     // Unrelated CPU-heavy tests must not age this synthetic camera's accepted frames.
     var clock: FocusRackClock {
@@ -358,12 +356,8 @@ private final class RackFakeCamera: @unchecked Sendable {
         }
     }
     func holdNextDrive() { lock.withLock { hold = true } }
-    func blockPrepare() { prepareCondition.withLock { blocksPrepare = true } }
-    func releasePrepare() {
-        prepareCondition.withLock {
-            blocksPrepare = false
-            prepareCondition.broadcast()
-        }
+    func onNextPrepare(_ response: @escaping @Sendable (Int64) -> Bool) {
+        lock.withLock { nextPrepare = response }
     }
     func finish(_ outcome: NikonFocusRackDriveOutcome) {
         let pending = lock.withLock {
@@ -375,12 +369,12 @@ private final class RackFakeCamera: @unchecked Sendable {
         pending?.resume(returning: outcome)
     }
 
-    private func prepare() -> Bool {
-        prepareCondition.lock()
-        insidePrepare = true
-        while blocksPrepare { prepareCondition.wait() }
-        prepareCondition.unlock()
-        return true
+    private func prepare(_ runID: Int64) -> Bool {
+        let response = lock.withLock {
+            defer { nextPrepare = nil }
+            return nextPrepare
+        }
+        return response?(runID) ?? true
     }
 
     private func drive(_ runID: Int64, towardNear: Bool, pulses: UInt32) async
@@ -409,7 +403,7 @@ private final class RackFakeCamera: @unchecked Sendable {
 
     var access: NikonFocusRackAccess {
         .init(
-            isCurrent: { true }, prepareRun: { [self] _ in prepare() },
+            isCurrent: { true }, prepareRun: { [self] run in prepare(run) },
             requestStop: { [self] run in lock.withLock { stops.append(run) } },
             driveChunk: { [self] run, towardNear, pulses in
                 await drive(run, towardNear: towardNear, pulses: pulses)
@@ -507,14 +501,45 @@ private func waitForRack(_ condition: () async -> Bool) async throws {
     try await controller.handle(.reset)
     try await controller.handle(
         .capture(markID: "A", expectedFrameSequence: 4), observation: cameraObservation(4))
-    camera.blockPrepare()
+    camera.onNextPrepare { _ in
+        controller.invalidate(reason: "Synthetic source was replaced.")
+        controller.requestStop()
+        return true
+    }
     try await controller.handle(.nudge(towardNear: false, steps: 4))
-    try await waitForRack { camera.isPreparing }
-    controller.invalidate(reason: "Synthetic source was replaced.")
-    controller.requestStop()
-    camera.releasePrepare()
-    try await waitForRack { !(await controller.snapshot()).referenceValid }
-    #expect(!(await controller.snapshot()).referenceValid)
+    let stopped = await controller.states().first { !$0.busy }
+    #expect(stopped?.referenceValid == false)
+    #expect(camera.driveCount == 0)
+    await controller.close()
+}
+
+@Test(arguments: ["stop", "suspend", "lock", "refused"])
+func rackControllerDistinguishesCancelledPreparationFromCameraRefusal(action: String) async throws {
+    let camera = RackFakeCamera()
+    let controller = FocusRackController(driver: camera.access, clock: camera.clock)
+    await controller.observe(cameraObservation(1))
+    _ = await controller.states().first { $0.capabilities.canNudge }
+    try await controller.handle(
+        .capture(markID: "A", expectedFrameSequence: 2), observation: cameraObservation(2))
+    let before = await controller.snapshot()
+    camera.onNextPrepare { runID in
+        switch action {
+        case "stop": controller.requestStop()
+        case "suspend": controller.suspend()
+        case "lock": controller.lockInterface()
+        default: return false
+        }
+        // The SDK refuses to prepare a run whose stop reached it first.
+        return !camera.wasStopped(runID)
+    }
+    try await controller.handle(.nudge(towardNear: false, steps: 4))
+    let result = await controller.states().first { !$0.busy }
+    let stopped = try #require(result)
+    #expect(stopped.referenceValid == (action != "refused"))
+    if action != "refused" {
+        #expect(stopped.stepPosition == before.stepPosition)
+        #expect(stopped.captures == before.captures)
+    }
     #expect(camera.driveCount == 0)
     await controller.close()
 }

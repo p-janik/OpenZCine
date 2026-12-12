@@ -37,6 +37,7 @@ import com.opencapture.opencine.cameracontrols.chromeClickable
 internal data class FocusRackViewState(
     val canChangeFocusMode: Boolean = false, val reconnectRequired: Boolean = false,
     val modeSwitchPending: Boolean = false, val afSettingsPending: Boolean = false, val afSettingsRestoring: Boolean = false,
+    val canYieldToPhotoFocus: Boolean = false,
     val afSettingsFailure: String? = null,
     val phase: String = "idle", val phaseTitle: String = "", val playbackDetail: String? = null,
     val message: String = "Connect a camera to set focus marks.",
@@ -60,7 +61,9 @@ internal data class FocusRackViewState(
     val remainingDelay: Double = 0.0, val recording: Boolean? = null,
     val nudgeProgress: FocusRackNudgeProgressViewState? = null,
 ) {
-    val blocksOtherFocus: Boolean get() = active || modeSwitchPending || afSettingsPending || reconnectRequired
+    fun blocksOtherFocus(confirmedPhoto: Boolean = false): Boolean =
+        active || modeSwitchPending || reconnectRequired ||
+            (afSettingsPending && !(confirmedPhoto && canYieldToPhotoFocus))
 }
 
 /** Acknowledged setup progress supplied by Swift, never estimated by the shell. */
@@ -87,7 +90,7 @@ internal fun FocusRackPanel(
     setupEnabled: Boolean, onGoTo: (String) -> Unit, onRun: (String) -> Unit,
     onCalibrate: () -> Unit, onRetry: () -> Unit,
 ) {
-    val editable = setupEnabled && !state.blocksOtherFocus && state.afSettingsFailure == null
+    val editable = setupEnabled && !state.blocksOtherFocus() && state.afSettingsFailure == null
     val canSwitch = setupEnabled && state.canChangeFocusMode
     val status = rackStatus(state)
     val heading = MonitorType.text(11f, FontWeight.SemiBold)

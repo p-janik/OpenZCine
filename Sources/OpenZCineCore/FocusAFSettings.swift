@@ -38,6 +38,12 @@ public struct FocusAFSettingsValues: Equatable, Codable, Sendable {
         }
     }
 
+    /// Unknown acquisition cannot confirm a settled lens. Continuous AF needs a positive lock.
+    public func permitsRestoration(focusResult: PTPLiveViewFocusInfo.FocusResult?) -> Bool {
+        guard let mode, let focusResult, focusResult != .unknown else { return false }
+        return focusResult == .focused || (mode != "AF-F" && mode != "AF-C")
+    }
+
     /// Keep subject tracking from retargeting the lens between relative movements.
     public static let timedRack = Self(mode: "AF-S", area: "Auto", subject: "Off")
 }
@@ -106,12 +112,16 @@ public struct FocusAFSettingsLease: Sendable {
     private var observed: [FocusAFProperty: String] = [:]
     private var released: Set<FocusAFProperty> = []
     private var sequence: UInt64 = 0
+    private var needsMovieReadback = false
 
     /// Starts with no camera ownership.
     public init() {}
 
     /// True while setup or deferred restoration needs safe-point service.
     public var needsService: Bool { target != nil || restoring || pending != nil }
+
+    /// Only a deferred movie restore can yield to stills. An outstanding write keeps ownership.
+    public var canYieldToPhotoFocus: Bool { restoring && pending == nil }
 
     /// Captures restorable originals before setup. Explicit selection may re-own manual changes.
     public mutating func requestTimedRack(
@@ -155,7 +165,11 @@ public struct FocusAFSettingsLease: Sendable {
     }
 
     /// Latches observed manual changes; returning to an old app value cannot re-acquire ownership.
-    public mutating func observe(_ values: FocusAFSettingsValues) {
+    public mutating func observe(_ values: FocusAFSettingsValues, movie: Bool = true) {
+        // Stills and video share the displayed area and subject. After a flip only a fresh
+        // movie read at the camera safe point can distinguish a manual change from stale UI.
+        if !movie && sessionID != nil { needsMovieReadback = true }
+        guard movie, !needsMovieReadback else { return }
         for property in FocusAFProperty.allCases {
             guard let actual = values[property] else { continue }
             if let pending, pending.property == property {
@@ -179,7 +193,9 @@ public struct FocusAFSettingsLease: Sendable {
             abandon()
             return nil
         }
-        observe(observation.values)
+        if observation.movie && observation.focusIdle { needsMovieReadback = false }
+        observe(observation.values, movie: observation.movie)
+        guard !needsMovieReadback else { return nil }
         if restoring && applied.isEmpty && pending == nil {
             abandon()
             return nil
@@ -221,7 +237,7 @@ public struct FocusAFSettingsLease: Sendable {
     public func allows(_ change: FocusAFSettingChange, observation: FocusAFSettingsObservation)
         -> Bool
     {
-        pending == change && sessionID == observation.sessionID
+        !needsMovieReadback && pending == change && sessionID == observation.sessionID
             && observation.permitsWrite(restoring: change.restoring)
             && change.restoring == restoring
             && !released.contains(change.property)
@@ -269,6 +285,7 @@ public struct FocusAFSettingsLease: Sendable {
     /// A replacement connection never inherits old setting ownership or pending restoration.
     public mutating func abandon() {
         sessionID = nil
+        needsMovieReadback = false
         pending = nil
         target = nil
         restoring = false

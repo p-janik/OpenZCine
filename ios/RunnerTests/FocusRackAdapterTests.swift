@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 import OpenZCineCore
 import Testing
 import UIKit
@@ -571,6 +572,48 @@ struct FocusAFSettingsAdapterTests {
     }
 
     @Test(
+        "Photo focus stays usable while TIMED waits for fresh movie settings",
+        arguments: [false, true])
+    func photoFocusDuringDeferredMovieRestore(queuedRestore: Bool) async throws {
+        let (model, native, wire, rack) = try await fixture()
+        defer {
+            model.debugAdoptEstablishedMediaSession(nil)
+            native.close()
+        }
+        let originals = await wire.values()
+        rack.requestAFSetup()
+        try await drain(model, rack: rack)
+        if queuedRestore {
+            rack.closePanel()
+            model.debugSeedFocusAF(recording: false)
+            #expect(await model.debugServiceFocusAFSettings())
+            try #require(rack.afSettings.pending != nil)
+        }
+        model.applyCameraRead(.liveViewSelector, Data([0]))
+        if queuedRestore {
+            #expect(!rack.allowsAutofocus)
+            #expect(await model.debugServiceNextCameraWrite())
+        }
+        model.applyCameraRead(.stillFocusMode, Data([0]))
+        model.applyCameraRead(.stillFocusMeteringMode, Data([2, 0]))
+        model.applyCameraRead(.afSubjectDetection, Data([3]))
+        model.debugSeedFocusAF(recording: false)
+        #expect(!rack.isActive && rack.afSettings.restoring)
+        #expect(rack.allowsAutofocus)
+        #expect(model.focusPullUnavailable == nil)
+        #expect(!(await model.debugServiceFocusAFSettings()))
+        #expect(await wire.values() == .timedRack)
+
+        model.applyCameraRead(.liveViewSelector, Data([1]))
+        #expect(!rack.allowsAutofocus)
+        #expect(model.focusPullUnavailable != nil)
+        #expect(!(await model.debugServiceFocusAFSettings()))
+        try await drain(model, rack: rack)
+        #expect(await wire.values() == originals)
+        #expect(rack.allowsAutofocus)
+    }
+
+    @Test(
         "Automatic setup restores confirmed originals after recording stops and keeps manual edits")
     func setupRestoreAndManualArea() async throws {
         let (model, native, wire, rack) = try await fixture()
@@ -612,7 +655,7 @@ struct FocusAFSettingsAdapterTests {
             native.close()
         }
         rack.requestAFSetup()
-        await wire.holdNextAFRead()
+        await wire.holdNextRead(.movieFocusMode)
         let preparing = Task { await model.debugServiceFocusAFSettings() }
         await wire.waitForRead()
         rack.manualAFChange(.area)
@@ -811,7 +854,7 @@ struct FocusAFSettingsAdapterTests {
         await held.waitForDrive()
         rack.present(displayedIdle)
         rack.debugBindController(controller)
-        await wire.holdNextAFRead()
+        await wire.holdNextRead(.movieFocusMode)
         let preparing = Task { await model.debugServiceFocusAFSettings() }
         await wire.waitForRead()
         rack.closePanel()
@@ -938,6 +981,45 @@ struct FocusAFSettingsAdapterTests {
         #expect(rack.afSettingsFailure == nil)
     }
 
+    @Test("TIMED waits for the last power zoom release and focal length readback")
+    func timedWaitsForRepeatedPowerZoom() async throws {
+        let (model, native, wire, rack) = try await fixture(values: .timedRack)
+        defer {
+            model.debugAdoptEstablishedMediaSession(nil)
+            native.close()
+        }
+        rack.closePanel()
+        model.applyCameraRead(.lensTypeML, Data(ByteCoding.uint64LE(1 << 8)))
+        try #require(model.showsPowerZoom && rack.canChangeMode)
+        await wire.holdNextRead(.focalLength)
+        model.startPowerZoom(.tele)
+        model.stopPowerZoom()
+        await wire.waitForRead()
+        model.startPowerZoom(.tele)
+        model.stopPowerZoom()
+        await wire.holdNextRead(.focalLength)
+        await wire.releaseRead()
+        await wire.waitForRead()
+
+        #expect(!model.focusRackObservation().externalFocusIdle)
+        model.openFocusRack()
+        #expect(!rack.isActive)
+        let settled = AsyncStream<Void>.makeStream()
+        withObservationTracking {
+            _ = model.focusControlExternalFocusIdle
+        } onChange: {
+            settled.continuation.yield(())
+        }
+        await wire.releaseRead()
+        if !model.focusControlExternalFocusIdle {
+            var events = settled.stream.makeAsyncIterator()
+            _ = await events.next()
+        }
+        #expect(model.focusRackObservation().externalFocusIdle)
+        model.openFocusRack()
+        #expect(rack.isActive)
+    }
+
     private func fixture(
         values: FocusAFSettingsValues = .init(mode: "AF-F", area: "Wide-S", subject: "People")
     ) async throws -> (NativeAppModel, NativeCameraSession, FocusAFQueueTransport, FocusRackModel) {
@@ -966,7 +1048,7 @@ private actor FocusAFQueueTransport: CameraTransport {
     nonisolated let kind = CameraTransportKind.usb
     private let establishment = LargeTransferTransport(operations: [
         .setDevicePropValue, .setDevicePropValueEx, .getDevicePropValue, .getDevicePropValueEx,
-        .deviceReady, .changeAfArea,
+        .deviceReady, .changeAfArea, .powerZoomDrive,
     ])
     private var properties: [UInt32: Data] = [PTPPropertyCode.liveViewSelector.rawValue: Data([1])]
     private var readiness = PTPResponseCode.ok
@@ -974,7 +1056,7 @@ private actor FocusAFQueueTransport: CameraTransport {
     private var shortRead: PTPPropertyCode?
     private var failedRead: PTPPropertyCode?
     private var expiredWrite: PTPPropertyCode?
-    private var holdRead = false
+    private var heldRead: PTPPropertyCode?
     private var readCompletion: CheckedContinuation<Void, Never>?
     private let readStarted = AsyncStream<Void>.makeStream()
     private(set) var writeCount = 0
@@ -999,10 +1081,9 @@ private actor FocusAFQueueTransport: CameraTransport {
     func shortNextRead(_ property: PTPPropertyCode) { shortRead = property }
     func failNextRead(_ property: PTPPropertyCode) { failedRead = property }
     func expireNextWrite(_ property: PTPPropertyCode) { expiredWrite = property }
-    func holdNextAFRead() { holdRead = true }
+    func holdNextRead(_ property: PTPPropertyCode) { heldRead = property }
     func waitForRead() async { _ = await readStarted.stream.first { _ in true } }
     func releaseRead() {
-        holdRead = false
         readCompletion?.resume()
         readCompletion = nil
     }
@@ -1056,10 +1137,8 @@ private actor FocusAFQueueTransport: CameraTransport {
             if !ignoreWrites { properties[property] = output }
             if Self.afProperties.contains(property) { writeCount += 1 }
         }
-        if holdRead, operation == .getDevicePropValue,
-            property == PTPPropertyCode.movieFocusMode.rawValue
-        {
-            holdRead = false
+        if operation == .getDevicePropValue, property == heldRead?.rawValue {
+            heldRead = nil
             readStarted.continuation.yield(())
             await withCheckedContinuation { readCompletion = $0 }
         }

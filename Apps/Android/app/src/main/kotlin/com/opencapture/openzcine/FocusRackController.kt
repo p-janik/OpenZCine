@@ -92,11 +92,11 @@ internal class FocusRackController(private val connectionOwner: Long, private va
     private val afInput = AtomicReference<String?>(null)
     private val afInputAt = AtomicLong(0)
     @Volatile private var afSuspended = false
-    private var afWriter: (suspend (JSONObject, () -> Boolean) -> JSONObject)? = null
+    private var afWriter: (suspend (JSONObject, () -> Boolean) -> JSONObject?)? = null
     private var afWriteJob: Job? = null
     private var afEffectID: Long? = null
-    /** The shell supplies only the existing admitted setting writer and actual readback. */
-    fun configureAFSettings(writer: suspend (JSONObject, () -> Boolean) -> JSONObject) { afWriter = writer }
+    /** A null readback means admission expired before dispatch. Camera errors must throw. */
+    fun configureAFSettings(writer: suspend (JSONObject, () -> Boolean) -> JSONObject?) { afWriter = writer }
 
     /** Manual intent retires ownership before even a same-value picker write can be queued. */
     fun manualAFSetting(property: String) {
@@ -294,6 +294,7 @@ internal class FocusRackController(private val connectionOwner: Long, private va
                 modeSwitchPending = reply.optBoolean("modeSwitchPending"),
                 afSettingsPending = reply.optBoolean("afSettingsPending"),
                 afSettingsRestoring = reply.optBoolean("afSettingsRestoring"),
+                canYieldToPhotoFocus = reply.optBoolean("canYieldToPhotoFocus"),
                 afSettingsFailure = reply.nullableString("afSettingsFailure"),
                 phase = if (nextStopPending) "stopping" else snapshot.getString("phase"),
                 phaseTitle = reply.optString("phaseTitle", ""), playbackDetail = reply.nullableString("playbackDetail"),
@@ -372,10 +373,10 @@ internal class FocusRackController(private val connectionOwner: Long, private va
         }
         afWriteJob = scope.launch {
             try {
-                if (!admitted()) {
+                val confirmed = if (admitted()) writer(change, admitted) else null
+                if (confirmed == null) {
                     send("afSettingsDeferred", JSONObject().put("afChange", change))
                 } else {
-                    val confirmed = writer(change, admitted)
                     afInput.set(confirmed.toString())
                     afInputAt.set(observationNanos())
                     observation?.put("afSettings", confirmed)

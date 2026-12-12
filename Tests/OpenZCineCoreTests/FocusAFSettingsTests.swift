@@ -18,6 +18,17 @@ import Testing
             rack: nil)
     }
 
+    @Test func movieAFRestorationRequiresKnownSingleOrAcquiredContinuousFocus() {
+        for mode in ["AF-S", "AF-C", "AF-F"] {
+            var values = FocusAFSettingsValues.timedRack
+            values.mode = mode
+            #expect(!values.permitsRestoration(focusResult: nil))
+            #expect(!values.permitsRestoration(focusResult: .unknown))
+            #expect(values.permitsRestoration(focusResult: .notFocused) == (mode == "AF-S"))
+            #expect(values.permitsRestoration(focusResult: .focused))
+        }
+    }
+
     @Test func unacquiredSubjectPermitsSetupButCannotAuthorizeRestoration() throws {
         var lease = FocusAFSettingsLease()
         let original = FocusAFSettingsValues(mode: "AF-F", area: "Auto", subject: "Off")

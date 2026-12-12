@@ -1965,20 +1965,20 @@ internal fun MonitorScreen(
                 focusControls.none(nativeWrites::isWaiting)
         }
         var focusAFCompletedSequence by remember(session, rackOwner) { mutableStateOf<Long?>(null) }
+        var previousAFSelector by remember(session, rackOwner) { mutableStateOf<String?>(null) }
         var previousAFReadback by remember(session, rackOwner) {
             mutableStateOf<Triple<String?, String?, String?>?>(null)
         }
         val settingsInput by rememberUpdatedState {
             val reported = session.reportedCameraProperties.value
             val values = Triple(reported.focusMode, reported.focusArea, reported.focusSubject)
-            if (previousAFReadback != null && previousAFReadback != values)
+            if (previousAFReadback != null && (previousAFReadback != values || previousAFSelector != reported.captureSelector))
                 focusAFCompletedSequence = liveFeedPresentation.acceptedFrameSequence
+            previousAFSelector = reported.captureSelector
             previousAFReadback = values
             val frameAt = liveFeedPresentation.acceptedAtSeconds
             val age = if (frameAt == null) 999.0 else android.os.SystemClock.elapsedRealtimeNanos() / 1e9 - frameAt
             val focus = liveFeedPresentation.focus?.takeUnless { it.isDebugFixture }
-            val focusSettled = focus != null && (reported.focusMode !in setOf("AF-F", "AF-C") ||
-                focus.result == com.opencapture.opencine.nikon.LiveFocusResult.FOCUSED)
             org.json.JSONObject()
                 .put("sessionID", if (session.state.value is CameraSessionState.Connected)
                     session.focusRackConnectionOwner?.toString() ?: org.json.JSONObject.NULL else org.json.JSONObject.NULL)
@@ -1991,7 +1991,7 @@ internal fun MonitorScreen(
                 .put("movie", reported.captureSelector == "video")
                 .put("foreground", rackForeground && !locked)
                 .put("focusIdle", age >= 0 && age <= 0.5 && focus != null && rackFocusIdle())
-                .put("restorationFocusSettled", focusSettled)
+                .put("focusResult", focus?.result?.name ?: org.json.JSONObject.NULL)
                 .put("commandsIdle", rackFocusIdle() && pendingCommandControl == null && !recordCommandPending)
                 .put("frameSequence", liveFeedPresentation.acceptedFrameSequence)
                 .put("focusAfterSequence", focusAFCompletedSequence ?: org.json.JSONObject.NULL)
@@ -2004,14 +2004,24 @@ internal fun MonitorScreen(
                     else -> CameraControl.FOCUS_SUBJECT
                 }
                 val commandAuthority = commonSession.captureCommandAuthority()
+                val refusedBeforeSend = java.util.concurrent.atomic.AtomicBoolean()
                 val admission = com.opencapture.opencine.nikon.CameraCommandAdmission(session) {
-                    session.focusRackConnectionOwner == rackOwner && commandAuthority() && admitted() &&
+                    val allowed = session.focusRackConnectionOwner == rackOwner && commandAuthority() && admitted() &&
                         change.optJSONObject("expectedValues")?.let {
                             focusAFSettingsReadbacksMatch(it, session.reportedCameraProperties.value)
                         } == true && session.reportedRecording.value == false &&
                         session.recordingState.value == CameraRecordingState.STANDBY
+                    if (!allowed) refusedBeforeSend.set(true)
+                    allowed
                 }
-                session.applyControl(control, change.getString("value"), admission)
+                try {
+                    session.applyControl(control, change.getString("value"), admission)
+                } catch (error: CameraControlException) {
+                    // The SDK also uses CommandRejected for real camera refusals. Only defer unsent writes.
+                    if (error == CameraControlException.CommandRejected && refusedBeforeSend.get())
+                        return@configureAFSettings null
+                    throw error
+                }
                 session.refreshProperties()
                 focusAFCompletedSequence = liveFeedPresentation.acceptedFrameSequence
                 settingsInput()
@@ -2088,7 +2098,7 @@ internal fun MonitorScreen(
         val switchTimed: (Boolean) -> Boolean = switch@{ timed ->
             if (operatorSession.locked || focusPull.running) return@switch false
             if (timed) {
-                if (!rackForeground || !rackFocusIdle() || focusRack.state.value.blocksOtherFocus) {
+                if (!rackForeground || !rackFocusIdle() || focusRack.state.value.blocksOtherFocus()) {
                     timedRefusal = appContext.getString(R.string.focus_rack_requires_camera)
                     return@switch false
                 }
@@ -2207,9 +2217,11 @@ internal fun MonitorScreen(
                     generation = liveFeedPresentation.focusGestureGeometryGeneration,
                 )
             }
+        fun FocusRackViewState.blocksCameraFocus() = blocksOtherFocus(
+            confirmedPhoto = isPhotographyMode && session.reportedCameraProperties.value.captureSelector == "photo")
         fun focusIsBusy(): Boolean {
             val current = focusRack.state.value
-            return focusPull.running || current.blocksOtherFocus || (focusPull.timed && !current.canAutofocus)
+            return focusPull.running || current.blocksCameraFocus() || (focusPull.timed && !current.canAutofocus)
         }
         val otherCameraCommandPending = pendingCommandControl != null || recordCommandPending
         val focusGestureContext =
@@ -2447,7 +2459,7 @@ internal fun MonitorScreen(
             connectedCamera = sessionState is CameraSessionState.Connected && !isDemoSession && frameSource == null,
             route = focusPullRoute,
         ) ?: when {
-            rackState.blocksOtherFocus || focusStack.isRunning || cameraFocusShiftRunning ||
+            rackState.blocksCameraFocus() || focusStack.isRunning || cameraFocusShiftRunning ||
                 focusCommandPending || controlsSurrendered || mediaOwnsCommandChannel || locked ->
                 stringResource(R.string.focus_rack_busy)
             else -> null
@@ -2733,7 +2745,7 @@ internal fun MonitorScreen(
                                 commandExplanation = commandTileExplanation(reason, commandPresentation.tiles.map { it.title })
                             })
                     },
-                    focusDrive = if (!rackState.blocksOtherFocus && !focusPull.running &&
+                    focusDrive = if (!rackState.blocksCameraFocus() && !focusPull.running &&
                         (showsMfStrip || showsZoom || showsHiRes)) { accepts ->
                         Column(
                             Modifier.fillMaxSize(),
@@ -2801,7 +2813,7 @@ internal fun MonitorScreen(
                             live = !isClean && !isCommand && editingDisplay == null && isMonitorFront,
                             openLive = { if (isClean) operatorSession.select(MonitorDisplayMode.LIVE) },
                             timedContent = { compact, modes, select -> RackContent(compact, modes, select) }) {
-                            if (focusPullBlocked != null || focusRack.state.value.blocksOtherFocus ||
+                            if (focusPullBlocked != null || focusRack.state.value.blocksCameraFocus() ||
                                 focusPull.timed || !isMonitorFront || !availability.canDriveCamera) return@accessory
                             // The pull owns the command channel next, not a retrying focus drive.
                             mfDrive.cancel()

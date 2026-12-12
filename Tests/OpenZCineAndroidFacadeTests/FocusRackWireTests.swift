@@ -66,6 +66,7 @@ private struct RackWireReply: Decodable {
     let afSettingsChange: FocusAFSettingChange?
     let afSettingsPending: Bool
     let afSettingsRestoring: Bool
+    let canYieldToPhotoFocus: Bool
     let afSettingsReady: Bool
     let afSettingsFailure: String?
 }
@@ -636,7 +637,7 @@ private func afWireFields(
             ],
             "recording": recording as Any? ?? NSNull(), "recordingPending": false,
             "movie": true, "foreground": foreground, "focusIdle": focusIdle, "commandsIdle": true,
-            "restorationFocusSettled": restorationFocusSettled,
+            "focusResult": restorationFocusSettled ? "FOCUSED" : "UNKNOWN",
         ]
     ]
 }
@@ -704,7 +705,7 @@ private func openTimedRack(
     let parked = try rackWireReply(wire, owner)
     #expect(parked.afSettingsRestoring && parked.afSettingsChange == nil)
     #expect(parked.state?.stepPosition == nil)
-    input["restorationFocusSettled"] = true
+    input["focusResult"] = "FOCUSED"
     fields["afSettings"] = input
     let restored = try await waitForRackWire(wire, owner, fields: fields) {
         $0.afSettingsChange != nil
@@ -760,6 +761,19 @@ private func completeAFWireChange(
         wire, owner, fields: afWireFields(camera, recording: true)
     ) { $0.afSettingsRestoring }
     #expect(deferred.afSettingsChange == nil)
+    var photo = afWireFields(camera)
+    var input = try #require(photo["afSettings"] as? [String: Any])
+    input["movie"] = false
+    input["values"] = ["mode": "AF-S", "area": "Dyn-S", "subject": "Animal"]
+    photo["afSettings"] = input
+    let parkedPhoto = try rackWireReply(wire, owner, kind: "observe", fields: photo)
+    #expect(parkedPhoto.afSettingsPending && parkedPhoto.canYieldToPhotoFocus)
+    #expect(parkedPhoto.afSettingsChange == nil)
+    // The selector can return to video before movie area and subject replace stills values.
+    input["movie"] = true
+    input["focusIdle"] = false
+    photo["afSettings"] = input
+    _ = try rackWireReply(wire, owner, kind: "observe", fields: photo)
     _ = try rackWireReply(
         wire, owner, kind: "observe", fields: afWireFields(camera, focusIdle: false))
     try await Task.sleep(for: .milliseconds(20))
@@ -771,7 +785,21 @@ private func completeAFWireChange(
         }
         let change = try #require(reply.afSettingsChange)
         #expect(change.restoring)
-        try completeAFWireChange(change, camera: camera, wire: wire, owner: owner)
+        #expect(!reply.canYieldToPhotoFocus)
+        if change.property == .subject {
+            // The body applied a movie write but switched to stills before the app refreshed.
+            camera.apply(change)
+            input["movie"] = false
+            photo["afSettings"] = input
+            photo["afChange"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(change))
+            _ = try rackWireReply(wire, owner, kind: "afSettingsComplete", fields: photo)
+            let waiting = try await waitForRackWire(wire, owner, fields: photo) {
+                $0.canYieldToPhotoFocus || $0.afSettingsFailure != nil
+            }
+            #expect(waiting.afSettingsFailure == nil && waiting.afSettingsPending)
+        } else {
+            try completeAFWireChange(change, camera: camera, wire: wire, owner: owner)
+        }
         _ = try await waitForRackWire(wire, owner, fields: afWireFields(camera)) {
             $0.afSettingsChange?.id != change.id
         }
@@ -1105,7 +1133,7 @@ private final class TimedRackWireFixture: @unchecked Sendable {
     let fixture = try TimedRackWireFixture()
     try await fixture.start()
     var input = try #require(fixture.fields()["afSettings"] as? [String: Any])
-    input["restorationFocusSettled"] = true
+    input["focusResult"] = "FOCUSED"
     _ = try fixture.step("closePanel", ["afSettings": input])
     _ = try fixture.step("openPanel", ["afSettings": input])
     for _ in 0..<2 {
@@ -1136,7 +1164,7 @@ func rackWireReopeningDuringRestorationWaitsForThePendingEffect(disposition: Str
     let fixture = try TimedRackWireFixture()
     try await fixture.start()
     var input = try #require(fixture.fields()["afSettings"] as? [String: Any])
-    input["restorationFocusSettled"] = true
+    input["focusResult"] = "FOCUSED"
     _ = try fixture.step("closePanel", ["afSettings": input])
     let restoring = try #require(
         try await waitForRackWire(
@@ -1177,7 +1205,7 @@ func rackWireReopeningDuringRestorationWaitsForThePendingEffect(disposition: Str
     #expect(ready.afSettingsFailure == nil && fixture.camera.values.mode == "AF-S")
     #expect(fixture.camera.values.area == (disposition == "manual" ? "Wide-S" : "Auto"))
     input = try #require(fixture.fields()["afSettings"] as? [String: Any])
-    input["restorationFocusSettled"] = true
+    input["focusResult"] = "FOCUSED"
     _ = try fixture.step("closePanel", ["afSettings": input])
     let closing = try #require(
         try await waitForRackWire(

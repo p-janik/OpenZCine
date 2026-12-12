@@ -91,6 +91,11 @@ struct FocusRackPendingCapture {
     var hapticsEnabled: Bool { model?.preferences.hapticsEnabled == true }
 
     var afSettingsPending: Bool { afSetupRequested || afSettings.needsService }
+    var afSettingsBlockFocus: Bool {
+        afSetupRequested
+            || (afSettings.needsService
+                && !(afSettings.canYieldToPhotoFocus && model?.focusControlInPhotoMode == true))
+    }
     var afSettingsFailure: String? {
         afSetupFailure ?? (afSetupRequested ? nil : afSettings.failure)
     }
@@ -116,7 +121,7 @@ struct FocusRackPendingCapture {
     }
 
     var allowsAutofocus: Bool {
-        guard !running, !modeSwitchPending, !afSettingsPending, state?.reconnectRequired != true
+        guard !running, !modeSwitchPending, !afSettingsBlockFocus, state?.reconnectRequired != true
         else { return false }
         guard isActive else { return true }
         return afSettingsFailure == nil && (state?.capabilities.canAutofocus ?? true)
@@ -548,9 +553,9 @@ struct FocusRackPendingCapture {
         return change
     }
 
-    func observesAFSettings(_ values: FocusAFSettingsValues) {
+    func observesAFSettings(_ values: FocusAFSettingsValues, movie: Bool) {
         let previous = afSettings.pending
-        afSettings.observe(values)
+        afSettings.observe(values, movie: movie)
         if previous != nil, afSettings.pending != previous { revokeAFWrite() }
     }
 

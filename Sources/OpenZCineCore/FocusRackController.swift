@@ -142,12 +142,14 @@ private final class FocusRackControlGate: @unchecked Sendable {
         lock.withLock { if generation == expected { action = .stop } }
     }
 
-    func retire(_ runID: Int64) {
+    /// Check cancellation before detaching the run so a later Stop cannot hide a refusal.
+    @discardableResult
+    func retire(_ runID: Int64) -> Bool {
         lock.withLock {
-            if self.runID == runID {
-                self.runID = nil
-                driveStarted = false
-            }
+            guard self.runID == runID else { return false }
+            self.runID = nil
+            driveStarted = false
+            return cancellationRequested
         }
     }
 }
@@ -537,9 +539,13 @@ public actor FocusRackController {
                     continue
                 }
                 guard driver.prepareRun(before.runID) else {
-                    gate.retire(before.runID)
-                    engine.interrupt(
-                        reason: "Camera control is unavailable. Reset marks.", at: clock.now())
+                    // The SDK rejects a run if its stop arrived before preparation.
+                    if gate.retire(before.runID) {
+                        synchronizeControl()
+                    } else {
+                        engine.interrupt(
+                            reason: "Camera control is unavailable. Reset marks.", at: clock.now())
+                    }
                     publish()
                     continue
                 }

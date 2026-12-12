@@ -62,6 +62,11 @@ On exit the app restores only settings it changed and still owns. A manual picke
 observed camera change releases that setting. Restoration waits for recording and focus work
 to stop and for focus to settle. It never follows the operator to a new connection.
 
+Switching the camera to photo mode closes TIMED. Once the lens and any pending write
+have stopped, you can use stills focus, PULL and SEQ. Movie AF restoration waits until
+you return to video and the camera reports fresh movie settings and a known focus result.
+Continuous AF also needs to confirm focus.
+
 A fresh image cannot recover the step count after an external focus action or partial move.
 If the camera confirms readiness but displacement is unknown, reset both marks. If readiness
 is unconfirmed, reconnect before setting new marks. Hiding or reopening the panel cannot

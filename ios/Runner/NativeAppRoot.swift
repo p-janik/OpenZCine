@@ -5976,6 +5976,9 @@ final class NativeAppModel {
     @ObservationIgnored private var focusRackFocusCommandsInFlight = 0
 
     var focusControlExternalFocusIdle: Bool { focusRackExternalFocusIdle }
+    var focusControlInPhotoMode: Bool {
+        isPhotographyMode && reportedPropertySnapshot.captureSelector == .photo
+    }
 
     private var focusAFSessionID: String? {
         guard let cameraSession else { return nil }
@@ -6007,12 +6010,6 @@ final class NativeAppModel {
         return true
     }
 
-    private var focusAFRestorationSettled: Bool {
-        guard let liveViewFocus else { return false }
-        return reportedPropertySnapshot.focusMode == "AF-F"
-            ? liveViewFocus.focusResult == .focused : liveViewFocus.focusResult != .unknown
-    }
-
     func showFocusAFNotice(_ message: String) { showMonitorNotice(message) }
 
     private func focusAFObservation(executingWrite: Bool = false) -> FocusAFSettingsObservation {
@@ -6033,7 +6030,8 @@ final class NativeAppModel {
             movie: reportedPropertySnapshot.captureSelector == .video,
             foreground: context.foregroundOwner && !interfaceLocked,
             focusIdle: focusAFHasFreshHeader && ready && commandsIdle,
-            restorationFocusSettled: focusAFRestorationSettled,
+            restorationFocusSettled: reportedFocusAFSettings.permitsRestoration(
+                focusResult: liveViewFocus?.focusResult),
             commandsIdle: commandsIdle, rack: focusRack?.state)
     }
 
@@ -6110,7 +6108,8 @@ final class NativeAppModel {
 
     private var lensBusy: Bool {
         focusPullRunning || isFocusStackRunning || isIntervalRunning || isStillCapturing
-            || cameraOpenCaptureRunning != nil || powerZoomHeld != nil || powerZoomStopping
+            || cameraOpenCaptureRunning != nil || powerZoomHeld != nil
+            || pendingPowerZoomCommands > 0
     }
 
     private var focusMotionPending: Bool {
@@ -6119,7 +6118,7 @@ final class NativeAppModel {
     }
 
     private var focusPanelOwnsLens: Bool {
-        focusMotionPending || focusRack?.isActive == true || focusRack?.afSettingsPending == true
+        focusMotionPending || focusRack?.isActive == true || focusRack?.afSettingsBlockFocus == true
     }
 
     /// The operator may override idle setup or restoration, but not a moving or unsettled lens.
@@ -6145,7 +6144,8 @@ final class NativeAppModel {
         guard !interfaceLocked else { return }
         let context = focusRackObservation()
         guard isDemoSession || (context.connected && context.foregroundOwner),
-            !isPhotographyMode, context.externalFocusIdle, focusRack?.canChangeMode != false
+            !isPhotographyMode, context.externalFocusIdle, focusRack?.canChangeMode != false,
+            focusRack?.afSettings.restoring != true
         else {
             showMonitorNotice(
                 localized(
@@ -11272,8 +11272,15 @@ final class NativeAppModel {
         let previous = reportedPropertySnapshot
         cameraPropertySnapshot = cameraPropertySnapshot.applying(property: property, data: data)
         reportedPropertySnapshot = reportedPropertySnapshot.applying(property: property, data: data)
-        if property == .liveViewSelector, reportedPropertySnapshot.captureSelector == .photo {
-            focusRack?.closePanel()
+        if property == .liveViewSelector,
+            previous.captureSelector != reportedPropertySnapshot.captureSelector
+        {
+            fenceFocusAFHeader()
+            focusRack?.revokeAFWrite()
+            if reportedPropertySnapshot.captureSelector != .video {
+                focusRack?.observesAFSettings(reportedFocusAFSettings, movie: false)
+                focusRack?.closePanel()
+            }
         }
         if focusRack?.isActive == true,
             previous.lensDiffers(from: reportedPropertySnapshot)
@@ -11299,7 +11306,8 @@ final class NativeAppModel {
                 focusRackExternalFocusAction()
                 fenceFocusAFHeader()
             }
-            focusRack?.observesAFSettings(reportedFocusAFSettings)
+            focusRack?.observesAFSettings(
+                reportedFocusAFSettings, movie: reportedPropertySnapshot.captureSelector == .video)
         }
         nikonGyro.receive(snapshot: reportedPropertySnapshot)
         if property == .movieFileType {
@@ -13497,7 +13505,8 @@ final class NativeAppModel {
     private(set) var powerZoomHeld: NikonPowerZoomDirection?
     /// The last start or stop, so a quick press and release reach the camera in order.
     @ObservationIgnored private var powerZoomTask: Task<Void, Never>?
-    private var powerZoomStopping = false
+    /// A release still owns the lens through its focal read, even if another press is queued.
+    private var pendingPowerZoomCommands = 0
 
     /// Whether the W / T rocker belongs on the monitor: a camera session with a power zoom lens,
     /// never the demo or a relay watcher, who see the picture but do not drive the lens.
@@ -13534,15 +13543,19 @@ final class NativeAppModel {
             return
         }
         powerZoomHeld = direction
+        pendingPowerZoomCommands += 1
         let speed = powerZoomSpeed
         let previous = powerZoomTask
         powerZoomTask = Task { [weak self] in
             await previous?.value
+            defer { self?.pendingPowerZoomCommands -= 1 }
+            guard self?.cameraSession === session else { return }
             do {
                 try await session.powerZoom(direction, speed: speed)
             } catch {
                 guard let self, self.cameraSession === session else { return }
-                if self.powerZoomHeld == direction { self.powerZoomHeld = nil }
+                // A failed start must not release a later press in the same direction.
+                if self.pendingPowerZoomCommands == 1 { self.powerZoomHeld = nil }
                 self.showMonitorNotice("The camera did not start the power zoom.")
             }
         }
@@ -13554,12 +13567,12 @@ final class NativeAppModel {
         guard powerZoomHeld != nil else { return }
         powerZoomHeld = nil
         guard let session = cameraSession else { return }
-        powerZoomStopping = true
+        pendingPowerZoomCommands += 1
         let speed = powerZoomSpeed
         let previous = powerZoomTask
         powerZoomTask = Task { [weak self] in
             await previous?.value
-            defer { self?.powerZoomStopping = false }
+            defer { self?.pendingPowerZoomCommands -= 1 }
             try? await session.powerZoom(nil, speed: speed)
             guard let data = try? await session.readCameraProperty(.focalLength),
                 let self, self.cameraSession === session
