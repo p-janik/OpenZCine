@@ -2,6 +2,10 @@ package com.opencapture.openzcine
 
 import android.content.SharedPreferences
 import android.graphics.Bitmap
+import com.opencapture.opencine.appkit.MonitorControlModel
+import com.opencapture.opencine.appkit.MonitorDisplayMode
+import com.opencapture.opencine.appkit.MonitorOperatorSessionModel
+import com.opencapture.opencine.core.SettingKey
 import com.opencapture.opencine.nikon.LiveFocusInfo
 import com.opencapture.opencine.nikon.CameraPropertySnapshot
 import com.opencapture.openzcine.bridge.SwiftCore
@@ -32,11 +36,6 @@ internal fun focusAFSettingsReadbacksMatch(expected: JSONObject, actual: CameraP
         value != null && !expected.isNull(key) && expected.optString(key) == value
     }
 
-/** Explicit Native mode selection releases the app point lock, preserving the interface lock. */
-internal fun focusPointLockedAfterModeSelection(pointLocked: Boolean, currentMode: String,
-    selectedMode: String, interfaceLocked: Boolean): Boolean =
-    pointLocked && (interfaceLocked || currentMode != "timedRack" || selectedMode != "nativeAF")
-
 /** Native transport to a Swift runner; this boundary never exposes camera command actions. */
 internal interface FocusRackWirePort {
     fun create(connectionOwner: Long, templates: String): String?
@@ -50,12 +49,29 @@ private object NativeFocusRackWire : FocusRackWirePort {
     override fun close(owner: String) = SwiftCore.focusRackClose(owner)
 }
 
+/** The control and display models outlive individual camera owners. Bind each hook only at model creation. */
+internal class FocusRackHooks {
+    var current: FocusRackController? = null
+
+    fun bind(control: MonitorControlModel) {
+        control.onSettingQueued = { key ->
+            if (key == SettingKey.FOCUS_MODE) current?.manualAFSetting("mode")
+            if (key == SettingKey.FOCUS_MODE || key == SettingKey.FOCUS_POINT) current?.externalFocus()
+        }
+        control.onRecordingStopRequested = { current?.stop() }
+    }
+
+    fun bind(display: MonitorOperatorSessionModel) {
+        display.onLockWillChange = { current?.interfaceLocked(it) }
+        display.onModeWillChange = { if (it == MonitorDisplayMode.COMMAND) current?.interrupt() }
+        display.onEditingWillBegin = { current?.interrupt() }
+    }
+}
+
 /** Main-thread shell adapter: forwards observations/intents, thumbnails and timing-template bytes. */
 internal class FocusRackController(private val connectionOwner: Long, private val preferences: SharedPreferences,
     private val scope: CoroutineScope, private val wire: FocusRackWirePort = NativeFocusRackWire,
     private val observationNanos: () -> Long = System::nanoTime,
-    private val nativeCheckpoint: AtomicReference<String?> = AtomicReference(null),
-    private val selectedFocusMode: AtomicReference<String?> = AtomicReference(null),
 ) {
     private var owner: String? = null
     private val mutableState = MutableStateFlow(FocusRackViewState())
@@ -72,19 +88,13 @@ internal class FocusRackController(private val connectionOwner: Long, private va
     private var pendingCapture: Triple<String, Long, Bitmap>? = null
     private var captures: Map<String, Long> = emptyMap()
     private var stopPending = false
-    private var pendingFocusMode: String? = null
+    @Volatile private var locked = false
     private val afInput = AtomicReference<String?>(null)
-    private val nativeInput = AtomicReference<Pair<String, Long>?>(null)
     private val afInputAt = AtomicLong(0)
     @Volatile private var afSuspended = false
     private var afWriter: (suspend (JSONObject, () -> Boolean) -> JSONObject)? = null
     private var afWriteJob: Job? = null
     private var afEffectID: Long? = null
-    private var nativeWriter: (suspend (JSONObject, () -> Boolean) -> Boolean)? = null
-    private var nativeCompletionInput: () -> JSONObject? = { null }
-    private var nativeWriteJob: Job? = null
-    private var nativeEffectID: Long? = null
-
     /** The shell supplies only the existing admitted setting writer and actual readback. */
     fun configureAFSettings(writer: suspend (JSONObject, () -> Boolean) -> JSONObject) { afWriter = writer }
 
@@ -93,28 +103,19 @@ internal class FocusRackController(private val connectionOwner: Long, private va
         send("manualAFSetting", JSONObject().put("afProperty", property))
     }
 
-    /** Coordinates are normalized in the camera space; the Swift value owns target and delay state. */
-    fun configureNativeAF(completionInput: () -> JSONObject? = { null },
-        writer: suspend (JSONObject, () -> Boolean) -> Boolean) {
-        nativeCompletionInput = completionInput
-        nativeWriter = writer
-    }
-    fun armNativeTarget(mark: String) = send("nativeAFArm", JSONObject().put("nativeAFMark", mark))
-    fun captureNativeTarget(x: Double, y: Double) = send("nativeAFCapture", JSONObject()
-        .put("nativeAFPoint", JSONObject().put("x", x).put("y", y)))
-    fun goNativeTarget(mark: String) = send("nativeAFGo", JSONObject().put("nativeAFMark", mark))
-    fun runNativeTarget(mark: String) = send("nativeAFRun", JSONObject().put("nativeAFMark", mark))
-    fun cancelNativeDelay() = send("nativeAFCancel")
-    fun nativeDelay(value: String) {
-        val seconds = value.toDoubleOrNull()
-        if (seconds == null || !seconds.isFinite()) {
-            mutableState.value = state.value.copy(error = "Enter a number for start delay.")
-            return
-        }
-        send("nativeAFDelay", JSONObject().put("nativeAFStartDelay", seconds))
+    fun interfaceLocked(value: Boolean) {
+        locked = value
+        send(if (value) "lockInterface" else "unlockInterface")
     }
 
-    fun openPanel() { afSuspended = false; activate(); send("openPanel") }
+    fun openPanel(): Boolean {
+        if (closed || locked) return false
+        afSuspended = false
+        activate()
+        if (owner == null) return false
+        send("openPanel")
+        return true
+    }
     /** Returning to an eligible monitor resumes settings service without replaying interrupted work. */
     fun resumeAFSettings(eligible: Boolean = true) {
         if (!eligible || !afSuspended) return
@@ -128,10 +129,6 @@ internal class FocusRackController(private val connectionOwner: Long, private va
         if (owner == null) {
             owner = runCatching { wire.create(connectionOwner,
                 preferences.getString(TEMPLATES_KEY, "[]") ?: "[]") }.getOrNull()
-            if (owner != null) nativeCheckpoint.get()?.let {
-                send("nativeAFRestoreCheckpoint", JSONObject().put("nativeAFCheckpointJSON", it)
-                    .put("focusMode", selectedFocusMode.get() ?: "timedRack"))
-            }
             if (owner != null) preferences.getString(CALIBRATION_KEY, null)?.let {
                 persistedCalibration = it
                 send("loadCalibration", JSONObject().put("calibrationJSON", it))
@@ -148,7 +145,6 @@ internal class FocusRackController(private val connectionOwner: Long, private va
 
     fun observe(value: JSONObject) {
         observation = value
-        nativeInput.set(value.toString() to observationNanos())
         afInput.set(value.optJSONObject("afSettings")?.toString())
         afInputAt.set(observationNanos())
         send("observe")
@@ -159,13 +155,8 @@ internal class FocusRackController(private val connectionOwner: Long, private va
         send("capture", JSONObject().put("markID", id).put("expectedFrameSequence", candidate.first))
     }
     fun nudge(near: Boolean, steps: Int) = send("nudge", JSONObject().put("towardNear", near).put("steps", steps))
-    fun selectFocusMode(mode: String) {
-        afSuspended = false
-        pendingFocusMode = mode
-        mutableState.value = state.value.copy(focusModeSwitchPending = true,
-            canChangeFocusMode = false, canAutofocus = false, canNativeAutofocus = false)
-        send("selectFocusMode", JSONObject().put("focusMode", mode))
-    }
+    fun pause() = send("pause")
+    fun resume() = send("resume")
     fun primary() = send("primary")
     fun run(direction: String) = send("run", JSONObject().put("direction", direction))
     fun goTo(mark: String) = send("goTo", JSONObject().put("markID", mark))
@@ -177,7 +168,6 @@ internal class FocusRackController(private val connectionOwner: Long, private va
     }
     fun reset() = send("reset")
     fun externalFocus() = send("externalFocus")
-    fun nativeTargetFocus() = send("nativeTargetFocus")
     fun interrupt() {
         afSuspended = true
         observation?.put("foregroundOwner", false)
@@ -186,11 +176,9 @@ internal class FocusRackController(private val connectionOwner: Long, private va
             afInput.set(it.toString())
             afInputAt.set(observationNanos())
         }
-        observation?.let { nativeInput.set(it.toString() to observationNanos()) }
         send("interrupt")
     }
     fun closePanel(): Boolean {
-        if (state.value.focusModeSwitchPending) return false
         observation?.put("foregroundOwner", false)
         pendingCapture = null
         send("closePanel")
@@ -223,9 +211,7 @@ internal class FocusRackController(private val connectionOwner: Long, private va
         closed = true
         poller?.cancel()
         afWriteJob?.cancel()
-        nativeWriteJob?.cancel()
         afInput.set(null)
-        nativeInput.set(null)
         owner?.let(wire::close)
         pendingCapture = null
         mutableThumbnails.value = emptyMap()
@@ -233,17 +219,13 @@ internal class FocusRackController(private val connectionOwner: Long, private va
 
     private fun send(kind: String, request: JSONObject = JSONObject()) {
         if (closed) return
+        if (locked && kind in setOf("openPanel", "capture", "nudge", "goTo", "run", "calibrate", "primary", "resume",
+            "reset", "updateTiming", "loadTemplate", "saveTemplate", "deleteTemplate")) return
         val handle = owner ?: return
         request.put("kind", kind)
         observation?.let {
             request.put("observation", it)
-            request.put("movieFocusMode", it.opt("movieFocusMode") ?: JSONObject.NULL)
-            request.put("photography", it.optBoolean("photography", false))
             if (!request.has("afSettings")) it.optJSONObject("afSettings")?.let { input -> request.put("afSettings", input) }
-            request.put("nativeAFInterfaceLocked", it.optBoolean("nativeAFInterfaceLocked"))
-            request.put("nativeAFPointLocked", it.optBoolean("nativeAFPointLocked"))
-            request.put("nativeAFCoordinateSpaceAvailable", it.optBoolean("nativeAFCoordinateSpaceAvailable"))
-            request.put("nativeAFUnrelatedCommandPending", it.optBoolean("nativeAFUnrelatedCommandPending"))
         }
         val reply = runCatching {
             wire.step(handle, request.toString())?.let { decodeReply(JSONObject(it)) }
@@ -263,13 +245,9 @@ internal class FocusRackController(private val connectionOwner: Long, private va
             }
             captures = validCaptures
             stopPending = reply.stopPending
-            pendingFocusMode = reply.pendingFocusMode
-            selectedFocusMode.set(state.focusMode)
             mutableState.value = state
         }
-        reply.nativeCheckpoint?.let(nativeCheckpoint::set)
         reply.afChange?.let(::executeAFSetting)
-        reply.nativeChange?.let(::executeNativeTarget)
         reply.savedTemplates?.let { saved ->
             if (saved != persistedTemplates) {
                 // Swift validates and emits this timing-only schema; store its bytes verbatim.
@@ -287,14 +265,12 @@ internal class FocusRackController(private val connectionOwner: Long, private va
     }
 
     private data class DecodedReply(val state: FocusRackViewState?, val stopPending: Boolean,
-        val pendingFocusMode: String?, val nativeCheckpoint: String?, val afChange: JSONObject?,
-        val nativeChange: JSONObject?, val savedTemplates: String?, val calibration: String?,
+        val afChange: JSONObject?, val savedTemplates: String?, val calibration: String?,
         val templates: List<FocusRackTimingViewState>?)
 
     // A malformed late field must not accept partial state, persist settings or queue a writer.
     private fun decodeReply(reply: JSONObject): DecodedReply {
         var nextStopPending = stopPending
-        var nextPendingMode = pendingFocusMode
         val state = reply.optJSONObject("state")?.let { snapshot ->
             val caps = snapshot.getJSONObject("capabilities")
             val primary = snapshot.getJSONObject("primary")
@@ -312,37 +288,23 @@ internal class FocusRackController(private val connectionOwner: Long, private va
             }
             val sharedBusy = snapshot.getBoolean("busy")
             nextStopPending = stopPending && sharedBusy
-            val sharedMode = reply.optString("focusMode", "timedRack")
-            val sharedModePending = reply.optBoolean("focusModeSwitchPending")
-            if (!sharedModePending && (sharedMode == pendingFocusMode || reply.nullableString("error") != null)) nextPendingMode = null
-            val modePending = sharedModePending || nextPendingMode != null
             FocusRackViewState(
-                focusMode = sharedMode,
-                focusModeSwitchPending = modePending,
-                canChangeFocusMode = reply.optBoolean("canChangeFocusMode") && !nextStopPending && !modePending,
+                canChangeFocusMode = reply.optBoolean("canChangeFocusMode") && !nextStopPending,
+                reconnectRequired = snapshot.optBoolean("reconnectRequired"),
+                modeSwitchPending = reply.optBoolean("modeSwitchPending"),
                 afSettingsPending = reply.optBoolean("afSettingsPending"),
                 afSettingsRestoring = reply.optBoolean("afSettingsRestoring"),
                 afSettingsFailure = reply.nullableString("afSettingsFailure"),
-                nativeAFDisabledReason = reply.nullableString("nativeAFDisabledReason"),
-                nativeAF = reply.optJSONObject("nativeAF")?.let { native ->
-                    NativeAFRackViewState(
-                        hasA = native.optJSONObject("a") != null, hasB = native.optJSONObject("b") != null,
-                        selectingMark = native.nullableString("selectingMark"), startDelay = native.optDouble("startDelay"),
-                        busy = native.optBoolean("busy"),
-                        canSet = native.optBoolean("canSet"),
-                        canGoToA = native.optBoolean("canGoToA"), canGoToB = native.optBoolean("canGoToB"),
-                        canRun = native.optBoolean("canRun"), canCancel = native.optBoolean("canCancel"),
-                        message = native.optString("message"), failure = native.nullableString("failure"))
-                } ?: NativeAFRackViewState(),
-                canNativeAutofocus = reply.optBoolean("canNativeAutofocus") && !nextStopPending && !modePending,
                 phase = if (nextStopPending) "stopping" else snapshot.getString("phase"),
+                phaseTitle = reply.optString("phaseTitle", ""), playbackDetail = reply.nullableString("playbackDetail"),
+                canResume = caps.optBoolean("canResume"), referenceValid = snapshot.optBoolean("referenceValid"),
                 message = snapshot.getString("message"), recovery = snapshot.nullableString("recoveryInstruction"),
                 admissionMessage = snapshot.nullableString("admissionMessage"),
                 error = reply.nullableString("error") ?: snapshot.nullableString("admissionMessage"),
                 position = if (snapshot.isNull("stepPosition")) null else snapshot.getInt("stepPosition"), marks = marks,
                 fromMark = transition.getString("fromMark"), toMark = transition.getString("toMark"),
                 duration = transition.getDouble("duration"), delay = transition.getDouble("delay"), easing = transition.getString("easing"),
-                recording = observation?.optBoolean("recording") == true,
+                recording = observation?.opt("recording") as? Boolean,
                 durationMode = transition.optString("durationMode", "timed"),
                 estimatedDuration = if (snapshot.isNull("estimatedDuration")) null else snapshot.getDouble("estimatedDuration"),
                 timingWarning = snapshot.nullableString("timingWarning"),
@@ -357,7 +319,7 @@ internal class FocusRackController(private val connectionOwner: Long, private va
                 canGoToA = caps.optBoolean("canGoToA"), canGoToB = caps.optBoolean("canGoToB"), primaryEnabled = primary.getBoolean("enabled") && !nextStopPending,
                 canCaptureA = caps.getBoolean("canCaptureA"), canCaptureB = caps.getBoolean("canCaptureB"),
                 canNudge = caps.getBoolean("canNudge"), canEdit = caps.getBoolean("canEditTiming"),
-                canReset = caps.getBoolean("canReset"), canAutofocus = caps.optBoolean("canAutofocus") && !modePending, canPause = caps.getBoolean("canPause"), canStop = caps.getBoolean("canStop"), active = snapshot.getBoolean("busy"),
+                canReset = caps.getBoolean("canReset"), canAutofocus = caps.optBoolean("canAutofocus"), canPause = caps.getBoolean("canPause"), canStop = caps.getBoolean("canStop"), active = snapshot.getBoolean("busy"),
                 completed = snapshot.getInt("completedSteps"), total = snapshot.getInt("totalSteps"),
                 remainingDelay = snapshot.optDouble("remainingDelay", 0.0),
                 nudgeProgress = snapshot.optJSONObject("nudgeProgress")?.let {
@@ -368,14 +330,12 @@ internal class FocusRackController(private val connectionOwner: Long, private va
             change.getLong("id")
             reply.optJSONObject("afSettingsExpectedValues")?.let { change.put("expectedValues", it) }
         }
-        val nativeChange = reply.optJSONObject("nativeAFChange")?.also { it.getLong("id") }
         val templates = reply.optJSONArray("templates")?.let { values ->
             (0 until values.length()).map { index ->
                 values.getJSONObject(index).let { FocusRackTimingViewState(it.getString("name"), it.toString()) }
             }
         }
-        return DecodedReply(state, nextStopPending, nextPendingMode,
-            reply.nullableString("nativeAFCheckpointJSON"), afChange, nativeChange,
+        return DecodedReply(state, nextStopPending, afChange,
             reply.optString("templatesJSON").takeIf { it.isNotEmpty() && it != "null" },
             reply.nullableString("calibrationJSON"), templates)
     }
@@ -383,70 +343,17 @@ internal class FocusRackController(private val connectionOwner: Long, private va
     private fun unavailableReply(handle: String) {
         // Fresh observations can restore reply admission; lifecycle suspension remains separate.
         afInput.set(null)
-        nativeInput.set(null)
         // Stop stays synchronous even when the reply cannot be decoded.
         runCatching { wire.step(handle, "{\"kind\":\"stop\"}") }
         mutableState.value = state.value.copy(error = "Focus Rack is unavailable; stop requested.",
             primaryEnabled = false, canChangeFocusMode = false, canAutofocus = false,
-            canNativeAutofocus = false, canCaptureA = false, canCaptureB = false,
+            canCaptureA = false, canCaptureB = false,
             canNudge = false, canEdit = false, canReset = false, canGoToA = false,
-            canGoToB = false, canPause = false, canStop = true,
-            nativeAF = state.value.nativeAF.copy(canSet = false, canRun = false,
-                canGoToA = false, canGoToB = false, canCancel = true),
+            canGoToB = false, canPause = false, canResume = false, canStop = true,
             pullAToB = state.value.pullAToB?.copy(enabled = false),
             pullBToA = state.value.pullBToA?.copy(enabled = false),
             calibration = state.value.calibration?.copy(enabled = false))
     }
-    private fun executeNativeTarget(change: JSONObject) {
-        val id = change.getLong("id")
-        if (nativeEffectID == id || nativeWriteJob?.isActive == true) return
-        val handle = owner ?: return
-        val writer = nativeWriter ?: return
-        nativeEffectID = id
-        val admitted = {
-            val input = nativeInput.get()
-            val age = input?.let { observationNanos() - it.second }
-            !closed && !afSuspended && input != null && age != null && age in 0..500_000_000L && runCatching {
-                val latest = JSONObject(input.first)
-                // Carry elapsed adapter time into Swift's frame-age check, without sharing a mutable JSONObject.
-                latest.put("frameAgeSeconds", latest.optDouble("frameAgeSeconds", 999.0) + age / 1e9)
-                val request = JSONObject().put("kind", "nativeAFAdmission").put("nativeAFRequestID", id)
-                    .put("observation", latest).put("movieFocusMode", latest.opt("movieFocusMode"))
-                    .put("photography", latest.optBoolean("photography"))
-                    .put("afSettings", latest.optJSONObject("afSettings"))
-                    .put("nativeAFInterfaceLocked", latest.optBoolean("nativeAFInterfaceLocked"))
-                    .put("nativeAFPointLocked", latest.optBoolean("nativeAFPointLocked"))
-                    .put("nativeAFCoordinateSpaceAvailable", latest.optBoolean("nativeAFCoordinateSpaceAvailable"))
-                    .put("nativeAFUnrelatedCommandPending", latest.optBoolean("nativeAFUnrelatedCommandPending"))
-                wire.step(handle, request.toString())?.let(::JSONObject)?.optBoolean("allowed") == true
-            }.getOrDefault(false)
-        }
-        nativeWriteJob = scope.launch {
-            val completion = JSONObject().put("nativeAFRequestID", id)
-            try {
-                if (!admitted() || !writer(change, admitted))
-                    completion.put("nativeAFFailure", "Target selection was cancelled before the camera accepted it.")
-            } catch (cancelled: CancellationException) {
-                completion.put("nativeAFFailure", "Target selection was cancelled before confirmation.")
-                throw cancelled
-            } catch (error: Exception) {
-                completion.put("nativeAFFailure", error.message ?: "The camera did not accept the target.")
-            } finally {
-                nativeCompletionInput()?.let { fresh ->
-                    afInput.set(fresh.toString())
-                    afInputAt.set(observationNanos())
-                    observation?.put("afSettings", fresh)
-                    observation?.let { latest ->
-                        nativeInput.get()?.second?.let { observedAt -> nativeInput.set(latest.toString() to observedAt) }
-                    }
-                    completion.put("afSettings", fresh)
-                }
-                send("nativeAFComplete", completion)
-                nativeWriteJob = null
-            }
-        }
-    }
-
     private fun executeAFSetting(change: JSONObject) {
         val id = change.getLong("id")
         if (afEffectID == id || afWriteJob?.isActive == true) return
@@ -457,7 +364,7 @@ internal class FocusRackController(private val connectionOwner: Long, private va
         val admitted = {
             val input = afInput.get()
             val age = observationNanos() - afInputAt.get()
-            !closed && !afSuspended && input != null && age in 0..500_000_000L && runCatching {
+            !closed && !locked && !afSuspended && input != null && age in 0..500_000_000L && runCatching {
                 val request = JSONObject().put("kind", "afSettingsAdmission")
                     .put("afChange", JSONObject(changeJSON)).put("afSettings", JSONObject(input))
                 wire.step(handle, request.toString())?.let(::JSONObject)?.optBoolean("allowed") == true

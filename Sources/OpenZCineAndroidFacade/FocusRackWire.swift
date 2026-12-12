@@ -11,33 +11,39 @@ public final class FocusRackWire: @unchecked Sendable {
 
     /// Creates an inert controller bound to the current native session owner, if present.
     public func create(connectionOwner: Int64, templatesJSON: String) -> String? {
-        guard templatesJSON.utf8.count <= 65_536 else { return nil }
-        let authority = Authority()
-        let access = NikonAndroidFocusRackAccess.capture(
-            connectionOwner: connectionOwner, cadence: .fastExperimental,
-            isAdmitted: { authority.admitted || authority.settingsReadAdmitted })
-        let driver: any FocusRackDriver
-        if let access { driver = access } else { driver = UnavailableDriver() }
-        return register(
-            driver: driver, authority: authority, templatesJSON: templatesJSON)
+        guard
+            let session = Session(capture: { admitted in
+                NikonAndroidFocusRackAccess.capture(
+                    connectionOwner: connectionOwner, cadence: .standard, isAdmitted: admitted)
+            })
+        else { return nil }
+        return create(session: session, templatesJSON: templatesJSON)
     }
 
-    // A fake driver exercises the actual wire and runner in host tests without a camera or JNI.
+    /// The SDK checks admission again at transport dispatch. A settings read may never
+    /// reactivate the controller's lens permission, even while a command waits for the camera.
+    struct Session {
+        fileprivate let authority: Authority
+        let movement: NikonFocusRackAccess
+        let readSettings: @Sendable () async throws -> NikonFocusRackSafetySnapshot
+
+        init?(capture: (@escaping @Sendable () -> Bool) -> NikonFocusRackAccess?) {
+            let authority = Authority()
+            guard let movement = capture({ authority.admitted }),
+                let readSettings = capture({ authority.settingsReadAdmitted })?.refreshSafety
+            else { return nil }
+            self.authority = authority
+            self.movement = movement
+            self.readSettings = readSettings
+        }
+    }
+
     func create(
-        driver: any FocusRackDriver, templatesJSON: String = "[]",
-        clock: FocusRackClock = .monotonic
+        session: Session, templatesJSON: String = "[]", clock: FocusRackClock = .monotonic
     ) -> String? {
         guard templatesJSON.utf8.count <= 65_536 else { return nil }
-        return register(
-            driver: driver, authority: Authority(), templatesJSON: templatesJSON, clock: clock)
-    }
-
-    private func register(
-        driver: any FocusRackDriver, authority: Authority,
-        templatesJSON: String, clock: FocusRackClock = .monotonic
-    ) -> String {
-        let controller = FocusRackController(driver: driver, clock: clock)
-        let entry = Entry(controller: controller, driver: driver, authority: authority)
+        let controller = FocusRackController(driver: session.movement, clock: clock)
+        let entry = Entry(controller: controller, session: session, clock: clock)
         entry.loadTemplates(templatesJSON)
         let owner = UUID().uuidString
         lock.withLock { entries[owner] = entry }
@@ -52,8 +58,6 @@ public final class FocusRackWire: @unchecked Sendable {
             let entry = lock.withLock({ entries[owner] })
         else { return nil }
         if request.kind == "afSettingsAdmission" { return entry.admissionReply(request) }
-        if request.kind == "nativeAFAdmission" { return entry.nativeAdmissionReply(request) }
-        if request.kind.hasPrefix("nativeAF") { return entry.nativeStep(request) }
         entry.submit(request)
         return entry.reply()
     }
@@ -76,23 +80,10 @@ public final class FocusRackWire: @unchecked Sendable {
         let template: FocusRackTemplate?
         let name: String?
         let calibrationJSON: String?
-        let focusMode: FocusControlMode?
-        let movieFocusMode: String?
-        let photography: Bool?
         let afSettings: SettingsInput?
         let afProperty: FocusAFProperty?
         let afChange: FocusAFSettingChange?
         let afFailure: String?
-        let nativeAFMark: NativeAFMark?
-        let nativeAFPoint: NativeAFPoint?
-        let nativeAFRequestID: UInt64?
-        let nativeAFStartDelay: Double?
-        let nativeAFFailure: String?
-        let nativeAFInterfaceLocked: Bool?
-        let nativeAFPointLocked: Bool?
-        let nativeAFCoordinateSpaceAvailable: Bool?
-        let nativeAFUnrelatedCommandPending: Bool?
-        let nativeAFCheckpointJSON: String?
     }
 
     private struct SettingsInput: Decodable, Equatable, Sendable {
@@ -134,7 +125,7 @@ public final class FocusRackWire: @unchecked Sendable {
         }
     }
 
-    private final class Authority: @unchecked Sendable {
+    fileprivate final class Authority: @unchecked Sendable {
         private let lock = NSLock()
         private var allowed = false
         private var revision = 0
@@ -156,7 +147,8 @@ public final class FocusRackWire: @unchecked Sendable {
 
     private final class Entry: @unchecked Sendable {
         let controller: FocusRackController
-        let driver: any FocusRackDriver
+        let clock: FocusRackClock
+        let readSettings: @Sendable () async throws -> NikonFocusRackSafetySnapshot
         let authority: Authority
         private let lock = NSLock()
         private var state: FocusRackState?
@@ -167,11 +159,8 @@ public final class FocusRackWire: @unchecked Sendable {
         private var observer: Task<Void, Never>?
         private var closed = false
         private var wasRecording = false
-        private var focusMode = FocusControlMode.timedRack
-        private var movieFocusMode: String?
-        private var photography = false
+        private var interfaceLocked = false
         private var externalFocusIdle = true
-        private var modeSwitchPending = false
         private var afLease = FocusAFSettingsLease()
         private var afInput: SettingsInput?
         private var afRevision = 0
@@ -183,21 +172,17 @@ public final class FocusRackWire: @unchecked Sendable {
         private var afSetupRequested = false
         private var afManualBeforeCapture: Set<FocusAFProperty> = []
         private var panelOpen = false
-        private var nativeRack = NativeAFRack()
-        private var nativeObservation: FocusRackObservation?
-        private var nativeObservedAt: Double = 0
-        private var nativeInterfaceLocked = false
-        private var nativePointLocked = false
-        private var nativeCoordinateSpaceAvailable = false
-        private var nativeUnrelatedCommandPending = false
-        private var nativeAuthorityRevision = 0
-        private var nativeDispatchRevision: Int?
-        private var nativeFailure: String?
+        private var pendingPanelCloses = 0
+        private var timedReady: Bool {
+            panelOpen && pendingPanelCloses == 0 && afSetupReady && !afSuspended
+                && !afLease.needsService
+        }
 
-        init(controller: FocusRackController, driver: any FocusRackDriver, authority: Authority) {
+        init(controller: FocusRackController, session: Session, clock: FocusRackClock) {
             self.controller = controller
-            self.driver = driver
-            self.authority = authority
+            self.clock = clock
+            readSettings = session.readSettings
+            authority = session.authority
         }
 
         func loadTemplates(_ json: String) {
@@ -229,69 +214,49 @@ public final class FocusRackWire: @unchecked Sendable {
         }
 
         func submit(_ request: Request) {
-            let receivedAt = ProcessInfo.processInfo.systemUptime
+            let receivedAt = clock.now()
             lock.withLock {
                 guard !closed else { return }
+                if request.kind == "afSettingsComplete" || request.kind == "afSettingsDeferred" {
+                    guard let change = request.afChange, change == afLease.pending else { return }
+                }
                 acceptSettingsInput(request.afSettings)
-                acceptNativeInput(request, receivedAt: receivedAt)
-                if [
-                    "nativeAFCancel", "interrupt", "closePanel", "selectFocusMode",
-                    "manualAFSetting", "stop", "externalFocus",
-                ].contains(
-                    request.kind)
-                {
-                    revokeNativeWork()
+                if request.kind == "lockInterface" {
+                    interfaceLocked = true
                     authority.cancelPending()
+                    controller.lockInterface()
+                    revokeSettingsRead()
+                } else if request.kind == "unlockInterface" {
+                    interfaceLocked = false
+                    controller.unlockInterface()
                 }
                 if request.kind == "manualAFSetting", let property = request.afProperty {
                     if afSetupRequested { afManualBeforeCapture.insert(property) }
                     afLease.manualChange(property)
-                    afRevision += 1
-                    afEffectReady = false
-                    authority.setSettingsRead(false)
+                    authority.cancelPending()
+                    revokeSettingsRead()
                 }
                 if let observation = request.observation {
                     externalFocusIdle = observation.externalFocusIdle
-                    movieFocusMode = observation.connected ? request.movieFocusMode : nil
-                    photography = request.photography ?? false
                     let admitted =
-                        observation.connected && observation.foregroundOwner
-                        && focusMode == .timedRack && !modeSwitchPending
-                        && (!panelOpen || afSetupReady) && !afLease.needsService
+                        timedReady && observation.connected
+                        && observation.foregroundOwner && observation.externalFocusIdle
                     let wasAdmitted = authority.set(admitted)
-                    if wasRecording && !observation.recording {
-                        revokeNativeWork()
+                    if wasRecording && observation.recording == false {
                         authority.cancelPending()
                         controller.requestStop()
                     }
-                    wasRecording = observation.recording
-                    if wasAdmitted && !admitted {
-                        controller.suspend()
-                    }
+                    if let recording = observation.recording { wasRecording = recording }
+                    if wasAdmitted && !admitted { controller.suspend() }
                 }
                 if request.kind == "resumeAFSettings" { afSuspended = false }
                 if request.kind == "interrupt" {
                     afSuspended = true
                     afInput?.foreground = false
-                    afRevision += 1
-                    afEffectReady = false
-                    authority.setSettingsRead(false)
+                    revokeSettingsRead()
                 }
                 if request.kind == "openPanel" {
-                    nativeFailure = nil
-                    afSetupRequested = true
-                    afManualBeforeCapture.removeAll()
-                    afSuspended = false
-                    panelOpen = true
-                    afSetupReady = false
-                    authority.cancelPending()
-                    authority.set(false)
-                    controller.suspend()
-                }
-                if request.kind == "selectFocusMode" {
-                    guard request.focusMode != nil else { return }
-                    guard !modeSwitchPending, afLease.pending == nil,
-                        nativeRack.dispatchedRequest == nil, nativeRack.pendingRequest == nil,
+                    guard !interfaceLocked,
                         FocusControlModePolicy.canChange(
                             rack: state, externalFocusIdle: externalFocusIdle)
                     else {
@@ -301,50 +266,47 @@ public final class FocusRackWire: @unchecked Sendable {
                     afSetupRequested = true
                     afManualBeforeCapture.removeAll()
                     afSuspended = false
-                    modeSwitchPending = true
-                    nativeFailure = nil
+                    panelOpen = true
                     afSetupReady = false
-                    afEffectReady = false
-                    afRevision += 1
-                    authority.setSettingsRead(false)
-                    error = nil
-                    authority.cancelPending()
-                    authority.set(false)
+                    revokeSettingsRead()
                 }
-                if ["stop", "externalFocus", "nativeTargetFocus"].contains(request.kind) {
+                if request.kind == "stop" || request.kind == "externalFocus" {
                     authority.cancelPending()
                     controller.requestStop()
                 }
                 if request.kind == "closePanel" {
+                    pendingPanelCloses += 1
                     afSetupRequested = false
                     afManualBeforeCapture.removeAll()
                     panelOpen = false
                     afSetupReady = false
-                    afEffectReady = false
                     afFailure = nil
+                    revokeSettingsRead()
                     afLease.requestRestore()
-                    authority.setSettingsRead(false)
                 }
-                if request.kind == "interrupt" || request.kind == "closePanel" {
+                if ["interrupt", "openPanel", "closePanel"].contains(request.kind) {
                     authority.set(false)
                     authority.cancelPending()
                     controller.suspend()
                 }
                 let generation = authority.generation
+                let admittedAtReceipt = timedReady && !interfaceLocked
                 let ticket = controller.makeIntentTicket()
                 let previous = tail
                 tail = Task { [weak self] in
                     await previous?.value
                     guard let self, !self.lock.withLock({ self.closed }),
                         [
-                            "selectFocusMode", "openPanel", "closePanel", "manualAFSetting",
+                            "openPanel", "closePanel", "manualAFSetting",
                             "afSettingsComplete", "afSettingsDeferred", "resumeAFSettings",
                             "observe", "poll",
                         ].contains(request.kind)
                             || generation == self.authority.generation
                     else { return }
                     do {
-                        try await self.apply(request, receivedAt: receivedAt, ticket: ticket)
+                        try await self.apply(
+                            request, receivedAt: receivedAt, ticket: ticket,
+                            admittedAtReceipt: admittedAtReceipt)
                         await self.serviceSettings()
                         if request.kind != "observe" && request.kind != "poll" {
                             self.lock.withLock {
@@ -355,7 +317,6 @@ public final class FocusRackWire: @unchecked Sendable {
                         }
                     } catch {
                         self.lock.withLock {
-                            if request.kind == "selectFocusMode" { self.modeSwitchPending = false }
                             if !self.closed && generation == self.authority.generation {
                                 self.error = error.localizedDescription
                             }
@@ -365,83 +326,45 @@ public final class FocusRackWire: @unchecked Sendable {
             }
         }
 
-        private func apply(_ request: Request, receivedAt: Double, ticket: FocusRackIntentTicket)
-            async throws
-        {
+        private func apply(
+            _ request: Request, receivedAt: Double, ticket: FocusRackIntentTicket,
+            admittedAtReceipt: Bool
+        ) async throws {
             var observation = request.observation
             if observation != nil {
                 observation?.frameAgeSeconds += max(
-                    0, ProcessInfo.processInfo.systemUptime - receivedAt)
+                    0, clock.now() - receivedAt)
             }
-            if request.kind == "selectFocusMode" {
-                guard let selected = request.focusMode else {
-                    throw FocusRackError.invalidConfiguration
-                }
-                let current = await controller.snapshot()
-                lock.withLock { state = current }
-                guard
-                    FocusControlModePolicy.canChange(
-                        rack: current, externalFocusIdle: lock.withLock { externalFocusIdle })
-                else { throw FocusRackError.movementPending }
-                lock.withLock {
-                    nativeRack.cancel()
-                    focusMode = selected
-                    modeSwitchPending = true
-                    error = nil
-                    authority.cancelPending()
-                    authority.set(false)
-                }
-                controller.suspend()
-                if var admitted = observation {
-                    admitted.foregroundOwner = false
-                    await controller.observe(admitted)
-                } else {
-                    // A synthetic inactive observation applies the control fence without restoring authority.
-                    await controller.observe(
-                        .init(
-                            sessionID: "unavailable", connected: false, foregroundOwner: false,
-                            recording: false, frameSequence: nil, focus: nil))
-                }
-                // Subscribe after suspension was applied. Cached idle state cannot acknowledge cleanup.
-                for await fresh in await controller.states() {
-                    if (!fresh.busy && !fresh.capabilities.canStop)
-                        || fresh.phase == .stopUnconfirmed
-                    {
-                        lock.withLock {
-                            state = fresh
-                            modeSwitchPending = false
-                        }
-                        break
-                    }
-                }
-                try lock.withLock { try requestSettings(selected) }
-                return
-            }
-            if request.kind == "openPanel" {
-                try lock.withLock { try requestSettings(focusMode) }
-                controller.suspend()
+            if request.kind == "openPanel" || request.kind == "closePanel" {
                 if var observation {
                     observation.foregroundOwner = false
                     await controller.observe(observation)
-                } else {
-                    await controller.observe(
-                        .init(
-                            sessionID: "unavailable", connected: false,
-                            foregroundOwner: false, recording: false,
-                            frameSequence: nil, focus: nil))
                 }
                 for await fresh in await controller.states() {
-                    if (!fresh.busy && !fresh.capabilities.canStop)
-                        || fresh.phase == .stopUnconfirmed
-                    {
-                        break
+                    guard !fresh.busy, !fresh.capabilities.canStop else { continue }
+                    guard request.kind == "closePanel" else { break }
+                    // Stop can leave an activated chunk settling. Retire the marks only after
+                    // its outcome (including a reconnect requirement) is in the ledger.
+                    do {
+                        try await controller.handle(.discardMarks)
+                    } catch FocusRackError.referenceUnavailable {
+                        // A newer lock or interruption revoked this ticket and publishes fresh state.
+                        continue
                     }
+                    let retired = await controller.snapshot()
+                    lock.withLock {
+                        state = retired
+                        pendingPanelCloses -= 1
+                    }
+                    break
                 }
                 return
             }
+            if request.kind == "lockInterface" || request.kind == "unlockInterface" { return }
             if request.kind == "manualAFSetting" || request.kind == "resumeAFSettings" { return }
             if request.kind == "afSettingsDeferred", let change = request.afChange {
                 lock.withLock {
+                    guard afLease.pending == change else { return }
                     afLease.deferChange(change)
                     afEffectReady = false
                 }
@@ -449,6 +372,7 @@ public final class FocusRackWire: @unchecked Sendable {
             }
             if request.kind == "afSettingsComplete", let change = request.afChange {
                 lock.withLock {
+                    guard afLease.pending == change else { return }
                     if let message = request.afFailure {
                         afLease.fail(change, message: message)
                     } else if let input = afInput, let sessionID = input.sessionID {
@@ -458,23 +382,15 @@ public final class FocusRackWire: @unchecked Sendable {
                 }
                 return
             }
-            let timedIntent = ![
+            let monitoring = [
                 "poll", "observe", "loadCalibration", "stop", "interrupt",
-                "closePanel", "externalFocus", "nativeTargetFocus",
+                "externalFocus", "pause",
             ].contains(request.kind)
-            if timedIntent
-                && lock.withLock({
-                    focusMode != .timedRack || afLease.needsService || (panelOpen && !afSetupReady)
-                })
-            {
-                throw FocusRackError.referenceUnavailable
-            }
-            if observation != nil
-                && lock.withLock({
-                    focusMode == .nativeAF || afLease.needsService || (panelOpen && !afSetupReady)
-                })
-            {
-                observation?.foregroundOwner = false
+            try lock.withLock {
+                if !monitoring && (!admittedAtReceipt || !timedReady || interfaceLocked) {
+                    throw FocusRackError.referenceUnavailable
+                }
+                if !timedReady { observation?.foregroundOwner = false }
             }
             let intent: FocusRackIntent
             switch request.kind {
@@ -517,10 +433,8 @@ public final class FocusRackWire: @unchecked Sendable {
             case "resume": intent = .resume
             case "stop": return  // Already published synchronously at request receipt.
             case "reset": intent = .reset
-            case "externalFocus", "nativeTargetFocus": intent = .externalFocusAction
+            case "externalFocus": intent = .externalFocusAction
             case "interrupt": return
-            case "closePanel":
-                intent = .discardMarks
             case "loadTemplate":
                 guard let template = request.template else {
                     throw FocusRackError.invalidConfiguration
@@ -544,22 +458,29 @@ public final class FocusRackWire: @unchecked Sendable {
             try await controller.handle(intent, observation: observation, ticket: ticket)
         }
 
+        // A change already offered to the shell awaits its completion or deferral.
+        private func revokeSettingsRead() {
+            afRevision += 1
+            afEffectReady = false
+            if !afEffectOffered, let change = afLease.pending { afLease.deferChange(change) }
+            authority.setSettingsRead(false)
+        }
+
         // All ownership mutation and comparisons share the entry lock; I/O stays outside it.
         private func acceptSettingsInput(_ input: SettingsInput?) {
             guard let input else { return }
-            if let previous = afInput, previous.values != input.values {
-                revokeNativeWork()
-            }
             if afInput?.sessionID != input.sessionID {
                 afSetupRequested = false
                 afManualBeforeCapture.removeAll()
+                if afInput != nil {
+                    panelOpen = false
+                    afSetupReady = false
+                    authority.set(false)
+                    authority.cancelPending()
+                    controller.invalidate(reason: "Camera session changed. Reset both marks.")
+                }
             }
-            if input != afInput {
-                afRevision += 1
-                afEffectReady = false
-                if !afEffectOffered, let change = afLease.pending { afLease.deferChange(change) }
-                authority.setSettingsRead(false)
-            }
+            if input != afInput { revokeSettingsRead() }
             if let owner = afLease.sessionID, input.sessionID != owner {
                 afLease.abandon()
                 afEffectReady = false
@@ -570,7 +491,7 @@ public final class FocusRackWire: @unchecked Sendable {
             afLease.observe(input.values)
         }
 
-        private func requestSettings(_ mode: FocusControlMode) throws {
+        private func requestSettings() throws {
             // Reopening waits for the closing panel's reserved write before recapturing setup.
             guard afSetupRequested, afLease.pending == nil else { return }
             defer {
@@ -585,7 +506,7 @@ public final class FocusRackWire: @unchecked Sendable {
                 throw FocusAFSettingsError.unavailable
             }
             do {
-                try afLease.requestMode(mode, sessionID: sessionID, values: input.values)
+                try afLease.requestTimedRack(sessionID: sessionID, values: input.values)
                 for property in afManualBeforeCapture { afLease.manualChange(property) }
             } catch {
                 afFailure = error.localizedDescription
@@ -598,11 +519,11 @@ public final class FocusRackWire: @unchecked Sendable {
             let current = await controller.snapshot()
             let start: (SettingsInput, Int)? = lock.withLock {
                 state = current
-                guard !closed, !afSuspended, !modeSwitchPending,
-                    nativeRack.dispatchedRequest == nil
-                else { return nil }
+                guard !closed, pendingPanelCloses == 0, !afSuspended, !interfaceLocked else {
+                    return nil
+                }
                 if afSetupRequested {
-                    do { try requestSettings(focusMode) } catch {
+                    do { try requestSettings() } catch {
                         self.error = error.localizedDescription
                         return nil
                     }
@@ -625,12 +546,10 @@ public final class FocusRackWire: @unchecked Sendable {
             }
             guard let (input, revision) = start else { return }
             do {
-                let safety = try await driver.refreshSafety()
+                let safety = try await readSettings()
                 let change: FocusAFSettingChange? = lock.withLock {
                     authority.setSettingsRead(false)
-                    guard !closed, revision == afRevision, afInput == input,
-                        nativeRack.dispatchedRequest == nil
-                    else { return nil }
+                    guard !closed, revision == afRevision, afInput == input else { return nil }
                     let values = FocusAFSettingsValues(
                         mode: safety.focusMode, area: safety.focusArea,
                         subject: safety.focusSubject)
@@ -649,7 +568,7 @@ public final class FocusRackWire: @unchecked Sendable {
                 let invalidated = await controller.snapshot()
                 lock.withLock {
                     state = invalidated
-                    guard let latest = afInput,
+                    guard !closed, revision == afRevision, let latest = afInput,
                         afLease.allows(
                             change, observation: latest.observation(rack: invalidated, ready: true))
                     else {
@@ -667,258 +586,16 @@ public final class FocusRackWire: @unchecked Sendable {
             }
         }
 
-        private struct NativeChange: Encodable {
-            let id: UInt64
-            let mark: NativeAFMark
-            let point: NativeAFPoint
-        }
-
-        private struct NativeProjection: Encodable {
-            let a: NativeAFPoint?
-            let b: NativeAFPoint?
-            let selectingMark: NativeAFMark?
-            let startDelay: Double
-            let remainingDelay: Double
-            let busy: Bool
-            let dispatching: Bool
-            let canSet: Bool
-            let canGoToA: Bool
-            let canGoToB: Bool
-            let canRun: Bool
-            let canCancel: Bool
-            let message: String
-            let failure: String?
-        }
-
-        private func acceptNativeInput(_ request: Request, receivedAt: Double) {
-            if let observation = request.observation {
-                if let previous = nativeObservation, previous.sessionID != observation.sessionID {
-                    revokeNativeWork(retireDispatched: true)
-                }
-                if !observation.connected {
-                    revokeNativeWork(retireDispatched: true)
-                } else if !observation.foregroundOwner {
-                    revokeNativeWork()
-                }
-                nativeObservation = observation
-                nativeObservedAt = receivedAt
-                movieFocusMode = observation.connected ? request.movieFocusMode : nil
-                photography = request.photography ?? false
-            }
-            if let locked = request.nativeAFInterfaceLocked {
-                if locked && !nativeInterfaceLocked { revokeNativeWork() }
-                nativeInterfaceLocked = locked
-            }
-            if let locked = request.nativeAFPointLocked {
-                if locked && !nativePointLocked { revokeNativeWork() }
-                nativePointLocked = locked
-            }
-            if let available = request.nativeAFCoordinateSpaceAvailable {
-                nativeCoordinateSpaceAvailable = available
-            }
-            if let pending = request.nativeAFUnrelatedCommandPending {
-                nativeUnrelatedCommandPending = pending
-            }
-        }
-
-        private func revokeNativeWork(retireDispatched: Bool = false) {
-            nativeAuthorityRevision += 1
-            nativeRack.cancel()
-            if retireDispatched, let active = nativeRack.dispatchedRequest {
-                _ = nativeRack.fail(id: active.id)
-                nativeDispatchRevision = nil
-            }
-        }
-
-        private func nativeDisabledReason(dispatching: Bool = false) -> String? {
-            let observation = nativeObservation
-            let age =
-                (observation?.frameAgeSeconds ?? 999)
-                + max(0, ProcessInfo.processInfo.systemUptime - nativeObservedAt)
-            return NativeAFAdmission(
-                connected: observation?.connected == true,
-                foreground: panelOpen && !afSuspended && observation?.foregroundOwner == true,
-                interfaceLocked: nativeInterfaceLocked, focusPointLocked: nativePointLocked,
-                liveViewFresh: nativeCoordinateSpaceAvailable && observation?.frameSequence != nil
-                    && age >= 0 && age <= 0.5,
-                commandIdle: (dispatching
-                    || (observation?.externalFocusIdle == true
-                        && afInput?.commandsIdle == true))
-                    && state?.phase != .stopUnconfirmed
-                    && state?.busy != true && state?.capabilities.canStop != true
-                    && afInput?.recordingPending != true && !nativeUnrelatedCommandPending,
-                settingsPending: modeSwitchPending || afLease.needsService || !afSetupReady,
-                settingsFailure: afFailure ?? afLease.failure,
-                configured: focusMode == .nativeAF
-                    && FocusControlModePolicy.nativeAFConfigured(
-                        movieFocusMode: movieFocusMode, photography: photography),
-                movieMode: !photography
-            ).disabledReason
-        }
-
-        private func nativeProjection() -> NativeProjection {
-            let available = nativeDisabledReason() == nil
-            let idle = nativeRack.pendingRequest == nil && nativeRack.dispatchedRequest == nil
-            let remaining = nativeRack.remainingDelay(at: ProcessInfo.processInfo.systemUptime)
-            let message: String
-            if nativeRack.dispatchedRequest != nil {
-                message = "Selecting target…"
-            } else if let blocker = nativeDisabledReason() {
-                message = blocker
-            } else if let selecting = nativeRack.selectingMark {
-                message = "Tap subject \(selecting.rawValue) in the picture."
-            } else if nativeRack.pendingRequest != nil {
-                message = "Starts in \(String(format: "%.1f", remaining)) s"
-            } else if let selected = nativeRack.lastSelectedMark {
-                message = "Target \(selected.rawValue) selected"
-            } else {
-                message = "Set A and B by tapping subjects in the picture."
-            }
-            return NativeProjection(
-                a: nativeRack.target(for: .a), b: nativeRack.target(for: .b),
-                selectingMark: nativeRack.selectingMark, startDelay: nativeRack.startDelay,
-                remainingDelay: remaining, busy: !idle,
-                dispatching: nativeRack.dispatchedRequest != nil,
-                canSet: available && idle,
-                canGoToA: available && idle && nativeRack.target(for: .a) != nil,
-                canGoToB: available && idle && nativeRack.target(for: .b) != nil,
-                canRun: available && idle && nativeRack.target(for: .a) != nil
-                    && nativeRack.target(for: .b) != nil,
-                canCancel: nativeRack.pendingRequest != nil || nativeRack.selectingMark != nil,
-                message: message, failure: nativeFailure)
-        }
-
-        private func nativeChange() -> NativeChange? {
-            guard nativeDisabledReason() == nil,
-                let request = nativeRack.dueRequest(at: ProcessInfo.processInfo.systemUptime)
-            else { return nil }
-            return NativeChange(id: request.id, mark: request.mark, point: request.point)
-        }
-
-        private func applyNative(_ request: Request) throws {
-            let now = ProcessInfo.processInfo.systemUptime
-            if request.kind == "nativeAFCancel" {
-                nativeRack.cancel()
-                return
-            }
-            if request.kind == "nativeAFComplete", let id = request.nativeAFRequestID {
-                if nativeRack.dispatchedRequest?.id == id,
-                    nativeDispatchRevision != nativeAuthorityRevision
-                {
-                    _ = nativeRack.fail(id: id)
-                    nativeDispatchRevision = nil
-                    nativeFailure = nil
-                    return
-                }
-                if let failure = request.nativeAFFailure {
-                    if nativeRack.fail(id: id) {
-                        nativeFailure = failure
-                        nativeDispatchRevision = nil
-                    } else if nativeRack.pendingRequest?.id == id {
-                        nativeRack.cancel()
-                        nativeFailure = failure
-                    }
-                } else {
-                    if nativeRack.complete(id: id) {
-                        nativeFailure = nil
-                        nativeDispatchRevision = nil
-                    }
-                }
-                return
-            }
-            if request.kind == "nativeAFRestoreCheckpoint" {
-                guard let checkpoint = request.nativeAFCheckpointJSON else {
-                    throw FocusRackError.invalidConfiguration
-                }
-                guard !panelOpen, !afLease.needsService, !modeSwitchPending else {
-                    throw FocusRackError.movementPending
-                }
-                try nativeRack.restoreCheckpointJSON(checkpoint)
-                if let selected = request.focusMode { focusMode = selected }
-                nativeFailure = nil
-                return
-            }
-            if let blocker = nativeDisabledReason() {
-                nativeFailure = blocker
-                throw FocusRackError.referenceUnavailable
-            }
-            nativeFailure = nil
-            switch request.kind {
-            case "nativeAFArm":
-                guard let mark = request.nativeAFMark else {
-                    throw FocusRackError.invalidConfiguration
-                }
-                try nativeRack.arm(mark)
-            case "nativeAFCapture":
-                guard let point = request.nativeAFPoint else {
-                    throw FocusRackError.invalidConfiguration
-                }
-                _ = try nativeRack.capture(point, now: now)
-            case "nativeAFGo", "nativeAFRun":
-                guard let mark = request.nativeAFMark else {
-                    throw FocusRackError.invalidConfiguration
-                }
-                _ = try nativeRack.request(mark, now: now, delayed: request.kind == "nativeAFRun")
-            case "nativeAFDelay":
-                guard let delay = request.nativeAFStartDelay else {
-                    throw FocusRackError.invalidConfiguration
-                }
-                try nativeRack.setStartDelay(delay)
-            default: throw FocusRackError.invalidConfiguration
-            }
-        }
-
-        // These intents only mutate the shared value. Accept them synchronously so Set A/B
-        // arms the very next picture tap, rather than waiting for the observation poll.
-        func nativeStep(_ request: Request) -> String? {
-            lock.withLock {
-                guard !closed else { return }
-                acceptSettingsInput(request.afSettings)
-                acceptNativeInput(request, receivedAt: ProcessInfo.processInfo.systemUptime)
-                do {
-                    try applyNative(request)
-                    error = nil
-                } catch {
-                    self.error = error.localizedDescription
-                    nativeFailure = error.localizedDescription
-                }
-            }
-            return reply()
-        }
-
-        func nativeAdmissionReply(_ request: Request) -> String? {
-            lock.withLock {
-                acceptSettingsInput(request.afSettings)
-                acceptNativeInput(request, receivedAt: ProcessInfo.processInfo.systemUptime)
-                guard let id = request.nativeAFRequestID else { return "{\"allowed\":false}" }
-                let dispatching = nativeRack.dispatchedRequest?.id == id
-                if dispatching && nativeDispatchRevision != nativeAuthorityRevision {
-                    return "{\"allowed\":false}"
-                }
-                guard nativeDisabledReason(dispatching: dispatching) == nil else {
-                    return "{\"allowed\":false}"
-                }
-                if dispatching { return "{\"allowed\":true}" }
-                do {
-                    _ = try nativeRack.beginDispatch(
-                        id: id, at: ProcessInfo.processInfo.systemUptime)
-                    nativeDispatchRevision = nativeAuthorityRevision
-                    return "{\"allowed\":true}"
-                } catch { return "{\"allowed\":false}" }
-            }
-        }
-
         func admissionReply(_ request: Request) -> String? {
             lock.withLock {
-                acceptSettingsInput(request.afSettings)
+                guard !closed, let change = request.afChange, change == afLease.pending,
+                    let input = request.afSettings, input.sessionID == change.sessionID
+                else { return "{\"allowed\":false}" }
+                acceptSettingsInput(input)
                 let allowed =
-                    request.afChange.map { change in
-                        afEffectReady && !afSuspended && nativeRack.dispatchedRequest == nil
-                            && afInput.map {
-                                afLease.allows(
-                                    change, observation: $0.observation(rack: state, ready: true))
-                            } == true
-                    } ?? false
+                    afEffectReady && !afSuspended && !interfaceLocked
+                    && afLease.allows(
+                        change, observation: input.observation(rack: state, ready: true))
                 return "{\"allowed\":\(allowed)}"
             }
         }
@@ -927,36 +604,31 @@ public final class FocusRackWire: @unchecked Sendable {
             lock.withLock {
                 struct Reply: Encodable {
                     let state: FocusRackState?
+                    let phaseTitle: String?
+                    let playbackDetail: String?
                     let error: String?
                     let templates: [FocusRackTemplate]
                     let templatesJSON: String
                     let calibrationJSON: String?
-                    let focusMode: FocusControlMode
-                    let focusModeSwitchPending: Bool
                     let canChangeFocusMode: Bool
-                    let nativeAFConfigured: Bool
-                    let canNativeAutofocus: Bool
+                    let modeSwitchPending: Bool
                     let afSettingsChange: FocusAFSettingChange?
                     let afSettingsExpectedValues: FocusAFSettingsValues?
                     let afSettingsPending: Bool
                     let afSettingsRestoring: Bool
                     let afSettingsReady: Bool
                     let afSettingsFailure: String?
-                    let nativeAF: NativeProjection
-                    let nativeAFChange: NativeChange?
-                    let nativeAFDisabledReason: String?
-                    let nativeAFCheckpointJSON: String?
                 }
                 var projectedState = state
-                let settingsBlocked = afLease.needsService || (panelOpen && !afSetupReady)
-                if modeSwitchPending || settingsBlocked {
-                    projectedState?.capabilities.canAutofocus = false
-                    projectedState?.capabilities.canNudge = false
-                    projectedState?.capabilities.canCaptureA = false
-                    projectedState?.capabilities.canCaptureB = false
-                    projectedState?.capabilities.canGoToA = false
-                    projectedState?.capabilities.canGoToB = false
-                    projectedState?.primary.enabled = false
+                if interfaceLocked || !timedReady {
+                    var capabilities = FocusRackCapabilities()
+                    capabilities.canEditTiming = false
+                    capabilities.canPause = state?.capabilities.canPause == true
+                    capabilities.canStop = state?.capabilities.canStop == true
+                    projectedState?.capabilities = capabilities
+                    if projectedState?.primary.kind != "pause" {
+                        projectedState?.primary.enabled = false
+                    }
                     projectedState?.pullAToB?.enabled = false
                     projectedState?.pullBToA?.enabled = false
                     projectedState?.calibration?.enabled = false
@@ -965,28 +637,21 @@ public final class FocusRackWire: @unchecked Sendable {
                     let json = String(data: saved, encoding: .utf8),
                     let data = try? JSONEncoder().encode(
                         Reply(
-                            state: projectedState, error: error,
+                            state: projectedState, phaseTitle: projectedState?.phase.title,
+                            playbackDetail: projectedState?.playbackDetail, error: error,
                             templates: templates, templatesJSON: json,
-                            calibrationJSON: calibrationJSON, focusMode: focusMode,
-                            focusModeSwitchPending: modeSwitchPending,
-                            canChangeFocusMode: !modeSwitchPending && afLease.pending == nil
-                                && nativeRack.dispatchedRequest == nil
-                                && nativeRack.pendingRequest == nil
+                            calibrationJSON: calibrationJSON,
+                            canChangeFocusMode: !interfaceLocked && pendingPanelCloses == 0
+                                && afLease.pending == nil
                                 && FocusControlModePolicy.canChange(
                                     rack: state, externalFocusIdle: externalFocusIdle),
-                            nativeAFConfigured: FocusControlModePolicy.nativeAFConfigured(
-                                movieFocusMode: movieFocusMode, photography: photography),
-                            canNativeAutofocus: nativeDisabledReason() == nil
-                                && nativeRack.dispatchedRequest == nil,
+                            modeSwitchPending: pendingPanelCloses > 0,
                             afSettingsChange: afEffectReady ? afLease.pending : nil,
                             afSettingsExpectedValues: afEffectReady ? afInput?.values : nil,
                             afSettingsPending: afSetupRequested || afLease.needsService,
                             afSettingsRestoring: afLease.restoring,
                             afSettingsReady: afSetupReady,
-                            afSettingsFailure: afFailure ?? afLease.failure,
-                            nativeAF: nativeProjection(), nativeAFChange: nativeChange(),
-                            nativeAFDisabledReason: nativeDisabledReason(),
-                            nativeAFCheckpointJSON: try? nativeRack.checkpointJSON()
+                            afSettingsFailure: afFailure ?? afLease.failure
                         ))
                 else { return nil }
                 if afEffectReady && afLease.pending != nil { afEffectOffered = true }
@@ -1011,18 +676,6 @@ public final class FocusRackWire: @unchecked Sendable {
                 await previous?.value
                 await controller.close()
             }
-        }
-    }
-
-    private struct UnavailableDriver: FocusRackDriver {
-        let isCurrent: @Sendable () -> Bool = { false }
-        let prepareRun: @Sendable (Int64) -> Bool = { _ in false }
-        let requestStop: @Sendable (Int64) -> Void = { _ in }
-        let driveChunk: @Sendable (Int64, Bool, UInt32) async -> NikonFocusRackDriveOutcome = {
-            _, _, _ in .cancelledBeforeActivation
-        }
-        let refreshSafety: @Sendable () async throws -> NikonFocusRackSafetySnapshot = {
-            throw FocusRackError.referenceUnavailable
         }
     }
 }

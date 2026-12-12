@@ -104,6 +104,14 @@ enum DemoHarness {
     static let launchSplashHold = value("ZC_DEMO_SPLASH_HOLD_MS").flatMap(Int.init)
         .map { Duration.milliseconds($0) }
 
+    static var referenceSplitReview: Bool {
+        #if DEBUG && targetEnvironment(simulator)
+            review?.screen == .live && review?.state == "reference-split"
+        #else
+            false
+        #endif
+    }
+
     // MARK: Environment access — Debug reads the process env; Release is hardwired inert.
 
     #if DEBUG
@@ -126,201 +134,48 @@ enum DemoHarness {
     #endif
 
     #if DEBUG
+        /// Driver-free panel layouts for the SIMULATED UI tests only.
         @MainActor static var focusRackFixtureState: FocusRackState? {
-            guard let fixture = focusRackFixture else { return nil }
+            guard let fixture = focusRackFixture,
+                ["ready", "guidedUnprepared", "moving", "paused"].contains(fixture)
+            else { return nil }
+            let active = fixture == "moving" || fixture == "paused"
+            let preparing = fixture == "guidedUnprepared"
             var state = FocusRackState.initial
             state.message = ""
-            state.preparationRecommended = false
-            state.preparingLens = false
-            state.capabilities.canEditTiming = true
-            state.capabilities.canReset = true
-            if fixture == "empty" || fixture == "entry" || fixture == "oneMark" {
-                state.capabilities.canCaptureA = true
-                state.capabilities.canCaptureB = true
-                state.capabilities.canNudge = true
-                state.capabilities.canAutofocus = true
-                state.message =
-                    fixture == "oneMark"
-                    ? "Focus the second subject with Near/Far, then set B."
-                    : "Focus your first subject, then set A."
-                if fixture == "oneMark" {
-                    state.program.marks = [.init(id: "A", stepPosition: 0)]
-                    state.stepPosition = 0
-                }
-                return state
-            }
             state.program = .init(
-                marks: [.init(id: "A", stepPosition: 0), .init(id: "B", stepPosition: 20)],
+                marks: [
+                    .init(id: "A", stepPosition: 0),
+                    .init(id: "B", stepPosition: preparing ? 100 : 20),
+                ],
                 transitions: [state.transition])
             state.captures = [
                 .init(markID: "A", revision: 1, sessionID: "SIMULATED", frameSequence: 1),
                 .init(markID: "B", revision: 2, sessionID: "SIMULATED", frameSequence: 2),
             ]
-            state.stepPosition = 0
             state.referenceValid = true
-            state.phase = .ready
-            state.capabilities.canCaptureA = true
-            state.capabilities.canCaptureB = true
-            state.capabilities.canGoToA = false
-            state.capabilities.canGoToB = true
-            state.capabilities.canNudge = true
-            state.primary = .init(
-                kind: "rehearse", title: "Rehearse A→B", enabled: true,
-                detail: state.transition.playbackDetail)
-            if [
-                "preparationReady", "preparationRecording", "preparationComplete",
-                "guidedUnprepared", "preparationMoving", "preparationPaused", "preparationStopping",
-            ].contains(fixture) {
-                state.program.marks = [
-                    .init(id: "A", stepPosition: 0), .init(id: "B", stepPosition: 100),
-                ]
-                let recording = fixture == "preparationRecording"
-                let completed = fixture == "preparationComplete"
-                state.preparationRecommended = !completed
-                if fixture == "guidedUnprepared" {
-                    state.estimatedDuration = 13.88
-                    state.timingWarning = "3 s target · ~13.88 s estimated. Timing is advisory."
-                    state.timingWarningIsEstimate = true
-                }
-                if fixture.hasPrefix("preparation")
-                    && ["preparationMoving", "preparationPaused", "preparationStopping"].contains(
-                        fixture)
-                {
-                    state.phase =
-                        fixture == "preparationPaused"
-                        ? .paused : fixture == "preparationStopping" ? .stopping : .moving
-                    state.preparingLens = fixture != "preparationStopping"
-                    state.busy = true
-                    state.completedSteps = 30
-                    state.totalSteps = 100
-                    state.capabilities.canNudge = false
-                    state.capabilities.canCaptureA = false
-                    state.capabilities.canCaptureB = false
-                    state.capabilities.canGoToA = false
-                    state.capabilities.canGoToB = false
-                    state.capabilities.canEditTiming = false
-                    state.capabilities.canPause = fixture == "preparationMoving"
-                    state.capabilities.canResume = fixture == "preparationPaused"
-                    state.capabilities.canStop = fixture != "preparationStopping"
-                    state.primary = .init(
-                        kind: fixture == "preparationPaused" ? "resume" : "pause",
-                        title: fixture == "preparationPaused"
-                            ? "Resume" : fixture == "preparationStopping" ? "Stopping…" : "Pause",
-                        enabled: fixture != "preparationStopping", detail: "3 s pull")
-                }
-                if completed {
-                    state.phase = .complete
-                    state.stepPosition = 100
-                    state.capabilities.canGoToA = true
-                    state.capabilities.canGoToB = false
-                }
-                state.calibration = .init(
-                    kind: "calibrate", title: "Prepare lens", enabled: !recording,
-                    detail: recording
-                        ? "Stop recording before preparing the lens"
-                        : "One pass \(completed ? "B→A" : "A→B") · recording stopped",
-                    disabledReason: recording ? "Stop recording before preparing the lens" : nil)
-            }
-            if fixture == "setupChanged" {
-                state.message = "Camera setup changed. Check A and B; reset marks if needed."
-            } else if fixture == "overrun" {
-                state.estimatedDuration = 3.39
-                state.timingWarning = "Timing target exceeded. The pull will continue."
-                state.timingWarningIsEstimate = true
-            } else if fixture == "overrunComplete" {
-                state.phase = .complete
-                state.stepPosition = 20
-                state.capabilities.canGoToA = true
-                state.capabilities.canGoToB = false
-                state.estimatedDuration = 3
-                state.actualMovementDuration = 15
-                state.timingWarning = "3 s target; completed in 15 s."
-                state.timingWarningIsEstimate = false
-            } else if fixture == "elsewhere" {
-                state.stepPosition = 10
-                state.capabilities.canGoToA = true
-                state.capabilities.canGoToB = true
-                state.primary = .init(
-                    kind: "rehearse", title: "Rehearse A→B", enabled: false,
-                    detail: state.transition.playbackDetail, disabledReason: "Go to A first")
-            } else if fixture == "recording" {
-                state.primary = .init(
-                    kind: "run", title: "Run A→B", enabled: true,
-                    detail: state.transition.playbackDetail)
-            } else if fixture == "moving" || fixture == "paused" || fixture == "overrunMoving" {
-                state.phase = fixture == "moving" ? .moving : .paused
-                if fixture == "overrunMoving" {
-                    state.phase = .moving
-                    state.timingWarning = "Timing target exceeded. Continuing to B."
-                }
-                state.busy = true
-                state.completedSteps = 8
-                state.totalSteps = 20
-                state.stepPosition = 8
-                state.capabilities.canCaptureA = false
-                state.capabilities.canCaptureB = false
-                state.capabilities.canNudge = false
-                state.capabilities.canEditTiming = false
-                state.capabilities.canGoToA = false
-                state.capabilities.canGoToB = false
-                state.capabilities.canPause = fixture != "paused"
-                state.capabilities.canResume = fixture == "paused"
-                state.capabilities.canStop = true
-                state.primary = .init(
-                    kind: fixture != "paused" ? "pause" : "resume",
-                    title: fixture != "paused" ? "Pause" : "Resume", enabled: true)
-            } else if fixture == "uncertain" || fixture == "reference" {
-                state.phase = fixture == "uncertain" ? .stopUnconfirmed : .uncertain
-                state.stepPosition = nil
-                state.referenceValid = false
-                state.recoveryInstruction =
-                    fixture == "uncertain"
-                    ? "Reconnect camera, then reset marks." : "Reset marks before moving focus."
-                state.message =
-                    "SIMULATED: Camera readiness is unconfirmed. Reconnect the camera before resetting marks. "
-                    + String(
-                        repeating: "The full diagnostic feedback remains scrollable. ", count: 8)
-                state.primary = .init(kind: "reset", title: "Reset marks", enabled: false)
-                state.capabilities = .init()
-            }
-            if fixture == "nudgeReady"
-                || ["nudgeNear", "nudgeFar", "nudgeNear100", "nudgeFar100"].contains(fixture)
-            {
+            state.stepPosition = active ? 8 : 0
+            state.phase = active ? (fixture == "paused" ? .paused : .moving) : .ready
+            state.busy = active
+            state.capabilities.canCaptureA = !active
+            state.capabilities.canCaptureB = !active
+            state.capabilities.canGoToB = !active
+            state.capabilities.canNudge = !active
+            state.capabilities.canEditTiming = !active
+            state.capabilities.canReset = !active
+            state.capabilities.canPause = fixture == "moving"
+            state.capabilities.canResume = fixture == "paused"
+            state.capabilities.canStop = active
+            if preparing {
                 state.preparationRecommended = true
+                state.estimatedDuration = 13.88
+                state.timingWarning = "3 s target · ~13.88 s estimated. Timing is advisory."
+                state.timingWarningIsEstimate = true
                 state.calibration = .init(
-                    kind: "calibrate", title: "Prepare lens", enabled: fixture == "nudgeReady",
-                    detail: fixture == "nudgeReady"
-                        ? "One pass A→B · recording stopped" : "Go to A or B first")
+                    kind: "calibrate", title: "Prepare lens", enabled: true,
+                    detail: "One pass A to B · recording stopped")
             }
-            if ["nudgeNear", "nudgeFar", "nudgeNear100", "nudgeFar100"].contains(fixture) {
-                let near = fixture.hasPrefix("nudgeNear")
-                let steps = fixture.hasSuffix("100") ? 100 : 10
-                let completed = steps * 30 / 100
-                state.phase = .moving
-                state.busy = true
-                state.completedSteps = completed
-                state.totalSteps = steps
-                state.stepPosition = near ? -completed : completed
-                state.nudgeProgress = .init(towardNear: near, steps: steps, percent: 30)
-                if !near {
-                    state.admissionMessage =
-                        "This move needs at least 4.00 seconds at the current camera cadence."
-                }
-                state.capabilities = .init()
-                state.capabilities.canStop = true
-                state.capabilities.canEditTiming = false
-                state.primary = .init(kind: "pause", title: "Pause", enabled: true)
-            }
-            if fixture == "atB" {
-                state.stepPosition = 20
-                state.capabilities.canGoToA = true
-                state.capabilities.canGoToB = false
-                state.phase = .complete
-                state.message = ""
-            }
-            state.updateTimedActions(
-                recording: fixture == "recording" || fixture == "preparationRecording",
-                ready: state.referenceValid)
+            state.updateTimedActions(recording: false, ready: true)
             return state
         }
     #endif
@@ -431,11 +286,14 @@ enum DemoHarness {
             captureState.withLock { state in
                 guard let beginsAt = state.beginsAt else { return nil }
                 let countdown = beginsAt.timeIntervalSinceNow
-                if countdown > 0 { return "Rack in \(Int(countdown.rounded(.up)))…" }
-                if state.written >= state.target {
-                    return "Run \(state.run): saved \(state.written)"
+                if countdown > 0 {
+                    return localized("Rack in \(String(Int(countdown.rounded(.up))))…")
                 }
-                return "Run \(state.run): \(state.written)/\(state.target)"
+                if state.written >= state.target {
+                    return localized("Run \(String(state.run)): saved \(String(state.written))")
+                }
+                return localized(
+                    "Run \(String(state.run)): \(String(state.written))/\(String(state.target))")
             }
         }
     #endif
@@ -503,7 +361,8 @@ enum DemoHarness {
         /// `applyLaunchEnvironment` stages them.
         private static func hooks(for review: ReviewLaunch) -> [String: String] {
             var session = [
-                "ZC_DEMO_AUTOSTART": "1", "ZC_DEMO_QUICK_SETTINGS": "1", "ZC_DEMO_ASSIST_ON": "EV",
+                "ZC_DEMO_AUTOSTART": "1", "ZC_DEMO_QUICK_SETTINGS": "1",
+                "ZC_DEMO_ASSIST_ON": localized("EV"),
             ]
             session["ZC_DEMO_EV"] = review.meteredEV.map { String(Int(($0 * 6).rounded())) }
             switch review.screen {
@@ -541,9 +400,13 @@ enum DemoHarness {
             #endif
             model.demoFeedImagePaths = DemoFeedImageDiscovery.launchImagePaths(
                 environment: env, fallbackDirectoryPath: localDemoFallback)
+            #if DEBUG && targetEnvironment(macCatalyst)
+                if env["ZC_DEMO_WEBCAM_TEST"] == "1" { model.startMacWebcamTestFeed() }
+            #endif
             if env["ZC_DEMO_AUTOSTART"] == "1" {
                 model.startDemoSession()
-                if focusRackFixture != nil, env["ZC_DEMO_FOCUS_RACK_AUTOOPEN"] != "0" {
+                if focusRackFixture != nil {
+                    model.focusPullEnabled = true
                     model.openFocusRack()
                 }
                 if env["ZC_DEMO_GRAPHICAL_REVIEW"] == "1" {
@@ -561,7 +424,9 @@ enum DemoHarness {
                 // header's 6048×3400 space) so the focus overlay — and the selected eye box — is
                 // visible in the demo. Tapping the feed moves it. ZC_DEMO_FOCUSBOX overrides.
                 model.demoSeedFocusPair()
-                if model.liveFrameImage == nil {
+                if referenceSplitReview {
+                    model.liveFrameImage = UIImage(named: "MockFeed")
+                } else if model.liveFrameImage == nil {
                     model.demoSelectFeedImage(1)
                 }
                 if let raw = env["ZC_DEMO_FEED_ROTATION"].flatMap(UInt8.init),
@@ -654,7 +519,7 @@ enum DemoHarness {
                 if let raw = env["ZC_DEMO_APP_TIMER"], Int(raw) != nil {
                     // Demo/screenshot affordance: arm the app self-timer so the countdown
                     // (beeper + tally border pulse) captures headlessly.
-                    model.setPhotoTimer(label: "\(raw)s")
+                    model.setPhotoTimer(label: localized("\(String(raw))s"))
                 }
                 if let raw = env["ZC_DEMO_INSTANT_REVIEW"] {
                     // Arms the REVIEW tool and fires one demo release so the post-capture
@@ -717,7 +582,7 @@ enum DemoHarness {
                     // monitor, where every camera affordance has to disappear.
                     model.videoSource = .hdmiCapture
                     model.hdmiCaptureState = .streaming(
-                        deviceName: "Capture Device", format: "1920×1080 @30")
+                        deviceName: localized("Capture Device"), format: "1920×1080 @30")
                     model.demoSuppressesCameraControl = raw != "hybrid"
                     if raw != "hybrid" { model.cameraState = .blank }
                 }
@@ -796,7 +661,7 @@ enum DemoHarness {
                 }
                 if let raw = env["ZC_DEMO_WAVE_MODE"],
                     let mode = MonitorWaveformMode(
-                        rawValue: raw.capitalized == "Rgb" ? "RGB" : raw.capitalized)
+                        rawValue: raw.capitalized == "Rgb" ? localized("RGB") : raw.capitalized)
                 {
                     // Demo/screenshot affordance: seed the waveform trace mode (luma/rgb).
                     model.scopePanels.waveform.options.mode = mode
@@ -848,7 +713,8 @@ enum DemoHarness {
                         let coords = parts[1].split(separator: ",").compactMap { Double($0) }
                         guard coords.count == 2 else { continue }
                         let portrait = parts[0].hasPrefix("portrait.")
-                        let id = String(parts[0].dropFirst(portrait ? "portrait.".count : 0))
+                        let id = String(
+                            parts[0].dropFirst(portrait ? localized("portrait.").count : 0))
                         // A unit square counts as landscape; a taller unit rect as portrait.
                         let unit = CGRect(x: 0, y: 0, width: 1, height: portrait ? 2 : 1)
                         let center = CGPoint(x: coords[0], y: coords[1] * unit.height)
@@ -1092,7 +958,9 @@ enum DemoHarness {
                     case "landscapeLeft": .landscapeLeft
                     default: .portrait
                     }
-                scenes.first?.requestGeometryUpdate(.iOS(interfaceOrientations: mask))
+                #if !targetEnvironment(macCatalyst)
+                    scenes.first?.requestGeometryUpdate(.iOS(interfaceOrientations: mask))
+                #endif
             }
             if let raw = env["ZC_DEMO_FEED_ASPECT"], env["ZC_DEMO_AUTOSTART"] != "1",
                 let aspect = PortraitFeedAspect(rawValue: raw)
@@ -1209,7 +1077,7 @@ enum DemoHarness {
                     DiscoveredCamera(ip: "192.168.1.44", name: "Z8_4005555", source: .bonjour),
                     DiscoveredCamera(
                         ip: "192.168.1.45", name: "Z6_3001234", source: .heldByAnotherDevice,
-                        heldByDeviceName: "Director's iPad"),
+                        heldByDeviceName: localized("Director's iPad")),
                 ]
                 model.nikonPort.found(model.discoveredCameras)
             }
@@ -1232,13 +1100,14 @@ enum DemoHarness {
                 model.connectionProgressUsesCard = mode != "standalone" && mode != "neverStarted"
                 model.connectionMessage =
                     mode == "neverStarted"
-                    ? "SIMULATED live view did not start." : "Reading camera settings…"
+                    ? localized("SIMULATED live view did not start.")
+                    : localized("Reading camera settings…")
             }
             if let entry = env["ZC_DEMO_CONNECT_CONSENT"] {
                 // SIMULATED consent on actual model paths; the test only cancels, and the integration port is staged.
                 let held = DiscoveredCamera(
                     ip: "192.0.2.45", name: "SIMULATED camera", source: .heldByAnotherDevice,
-                    heldByDeviceName: "SIMULATED other phone")
+                    heldByDeviceName: localized("SIMULATED other phone"))
                 model.nikonPort.demoOutcome = "connecting"
                 if entry == "direct" {
                     model.connectToCamera(held)
@@ -1364,51 +1233,68 @@ enum DemoHarness {
             let store = NativeCameraConnectionStore.shared
             for camera in store.savedCameras() { store.forgetKnownPairing(host: camera.host) }
             store.upsertSavedCamera(
-                host: "192.168.1.1", displayName: "Travel camera", transport: "Wi-Fi",
+                host: "192.168.1.1", displayName: localized("Travel camera"), transport: "Wi-Fi",
                 onCameraAccessPoint: true, serialNumber: "REVIEW-TRAVEL",
                 path: .cameraAccessPoint(ssid: nil))
             model.showSavedCameras()
         }
 
-        /// Demo/screenshot affordance: `ZC_DEMO_MULTICAM=<1-4>` opens the multicam stage with that
-        /// many scripted bodies (`DemoMulticamLink`) running the real pumps, plans and member
-        /// queues. `ZC_DEMO_MULTICAM_LAYOUT=grid` picks Grid; `ZC_DEMO_MULTICAM_REC=1` rolls A.
+        /// Demo/screenshot affordance: `ZC_DEMO_MULTICAM=<1-4>` opens Multiview with that many
+        /// scripted bodies (`DemoMulticamLink`) behind the real Nikon member links, coordinator
+        /// and plans. `ZC_DEMO_MULTICAM_LAYOUT=grid` picks Grid; `ZC_DEMO_MULTICAM_REC=1` rolls A.
         @MainActor private static func stageMulticam(
             count: Int, env: [String: String], model: NativeAppModel
         ) {
-            model.beginMulticam()
             let isos: [UInt32] = [800, 400, 1600, 6400]
             let batteries: [UInt8] = [87, 60, 35, 15]
-            model.multicam.connect = { record in
-                let index = Int(record.serialNumber?.suffix(1) ?? "") ?? 0
-                return DemoMulticamLink(
-                    serialNumber: record.serialNumber ?? "", iso: isos[index % 4],
-                    battery: batteries[index % 4])
+            let names = ["Wide", "Close", "High", "Roam"]
+            let bodies = (0..<min(4, max(0, count))).map { index in
+                (
+                    host: "10.0.0.\(20 + index)", name: names[index],
+                    body: DemoMulticamLink(
+                        serialNumber: "300012\(index)", iso: isos[index], battery: batteries[index],
+                        nLog: index % 2 == 0)
+                )
             }
-            if env["ZC_DEMO_MULTICAM_LAYOUT"] == "grid" { model.multicam.arrangement = .grid }
-            let paths: [CameraPath] = [
-                .usbC, .infrastructure(networkName: "Set"), .phoneHotspot,
-                .infrastructure(networkName: "Set"),
-            ]
-            for index in 0..<min(4, max(0, count)) {
-                let name = ["Wide", "Close", "High", "Roam"][index]
-                model.multicam.add(
-                    PTPIPSavedCameraRecord(
-                        host: index == 0 ? "usb:demo-zr" : "10.0.0.\(20 + index)",
-                        displayName: "ZR_300012\(index)",
-                        transport: paths[index].legacyTransportLabel, lastSeenAt: nil,
-                        presentation: PTPIPSavedCameraPresentation(customName: name),
-                        serialNumber: "300012\(index)", path: paths[index]),
-                    reachable: true)
+            let sightings = bodies.map {
+                DiscoveredCamera(ip: $0.host, name: $0.name, source: .bonjour)
+            }
+            model.beginMultiview(
+                environment: ZCineMultiviewEnvironment(
+                    connect: { host in
+                        guard let body = bodies.first(where: { $0.host == host })?.body else {
+                            throw DemoMulticamLink.Refusal()
+                        }
+                        return ZCineMemberTransport(body)
+                    },
+                    currentHolder: { _ in nil },
+                    sightings: { _, excluded in sightings.filter { !excluded.contains($0.ip) } },
+                    saved: { [] }, hostPath: DemoMultiviewPath(),
+                    isCameraRefusal: { _ in false }, presentationStore: nil))
+            guard let stage = model.multiview else { return }
+            if env["ZC_DEMO_MULTICAM_LAYOUT"] == "grid" {
+                stage.coordinator.presentation.layout = .grid
+            }
+            stage.coordinator.start()
+            for (index, demo) in bodies.enumerated() {
+                stage.coordinator.enqueueAdd(
+                    NikonMultiviewCamera(host: demo.host, name: demo.name), slot: index)
             }
             if env["ZC_DEMO_MULTICAM_REC"] == "1" {
                 Task {
-                    try? await Task.sleep(for: .seconds(2))
-                    guard let first = model.multicam.member(atSlot: 0) else { return }
-                    await model.multicam.run(model.multicam.plan(for: first.id))
+                    try? await Task.sleep(for: .seconds(3))
+                    await stage.coordinator.record(
+                        stage.coordinator.recordPlan(slot: 0), together: false)
                 }
             }
         }
+    }
+
+    /// The demo stage's phone: on the scripted bodies' Wi-Fi (10.0.0.10/24) whatever the host has.
+    @MainActor final class DemoMultiviewPath: StationHostPath {
+        func address(hotspot: Bool) -> String? { hotspot ? nil : "10.0.0.10" }
+        func netmask(hotspot: Bool) -> String? { hotspot ? nil : "255.255.255.0" }
+        func join(_ network: StationNetwork) async throws -> String? { nil }
     }
 
     /// Resolves numbered demo stills from the configured local-only feed directory.
@@ -1623,7 +1509,9 @@ enum DemoHarness {
                     .frame(width: 308)
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
-                            Button(enabled ? "Lock controls" : "Unlock controls") {
+                            Button(
+                                enabled ? localized("Lock controls") : localized("Unlock controls")
+                            ) {
                                 enabled.toggle()
                             }
                             .frame(minHeight: 44)
@@ -1758,7 +1646,7 @@ enum DemoHarness {
                     PairScreen(model: cameras, onDone: {}, onDiagnostics: {}, onReportProblem: {})
                 } else {
                     CamerasScreen(
-                        model: cameras, brandName: "SIMULATED", onPair: {}, onMedia: {},
+                        model: cameras, brandName: localized("SIMULATED"), onPair: {}, onMedia: {},
                         onSettings: {})
                 }
             } else {
@@ -1769,8 +1657,9 @@ enum DemoHarness {
         private func present(on owner: OperatorConsent) {
             owner.present(
                 OperatorConsentRequest(
-                    title: "SIMULATED decision", message: "No camera commands are connected.",
-                    confirmTitle: "Continue", onConfirm: { answers += 1 },
+                    title: localized("SIMULATED decision"),
+                    message: localized("No camera commands are connected."),
+                    confirmTitle: localized("Continue"), onConfirm: { answers += 1 },
                     onCancel: { cancellations += 1 }), source: "review")
         }
     }

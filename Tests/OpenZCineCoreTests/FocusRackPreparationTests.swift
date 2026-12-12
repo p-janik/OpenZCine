@@ -49,7 +49,8 @@ private func finishPreparation(_ engine: inout FocusRackEngine, now: inout Doubl
             #expect(engine.nextAction(at: now).kind == "idle")
             now += 0.0858
             engine.complete(
-                runID: action.runID, commandID: try #require(action.commandID), outcome: 0, at: now)
+                runID: action.runID, commandID: try #require(action.commandID), outcome: .complete,
+                at: now)
             now += 0.001
         case "readSafety":
             let started = now
@@ -107,14 +108,19 @@ func rackPreparationMeasuresBoundedSizesInOneExplicitPass(span: Int, fromA: Bool
     engine.observe(preparationContext(now, recording: true), at: now)
     #expect(engine.state(at: now).phase == .stopping)
     now += 0.0858
-    engine.complete(runID: first.runID, commandID: 0, outcome: 0, at: now)
+    engine.complete(runID: first.runID, commandID: 0, outcome: .complete, at: now)
     #expect(engine.state(at: now).phase == .stopped)
     #expect(engine.state(at: now).stepPosition == 149)
     #expect(engine.nextAction(at: now).kind == "idle")
 }
 
-@Test(arguments: [2, 3, 4, 5, 6, 0x12019])
-func rackPreparationFailureNeverContinuesOrCreditsUnfinishedCommands(outcome: Int) throws {
+@Test(arguments: [
+    NikonFocusRackDriveOutcome.stepTooSmall, .cancelledReady, .cancelledUnconfirmed, .uncertain,
+    .cancelledBeforeActivation, .activationRejected(0x2019),
+])
+func rackPreparationFailureNeverContinuesOrCreditsUnfinishedCommands(
+    outcome: NikonFocusRackDriveOutcome
+) throws {
     var (engine, now) = try preparationEngine(150)
     let before = engine.calibrationTimings
     try engine.calibrate(at: now)
@@ -133,7 +139,7 @@ func rackPreparationFailureNeverContinuesOrCreditsUnfinishedCommands(outcome: In
     let action = engine.nextAction(at: now)
     engine.requestStop(at: now)
     now += 0.0858
-    engine.complete(runID: action.runID, commandID: 0, outcome: 0, at: now)
+    engine.complete(runID: action.runID, commandID: 0, outcome: .complete, at: now)
     engine.observe(preparationContext(now), at: now)
     #expect(engine.state(at: now).stepPosition == 149)
     #expect(engine.state(at: now).calibration?.enabled == false)
@@ -149,7 +155,7 @@ func rackPreparationFailureNeverContinuesOrCreditsUnfinishedCommands(outcome: In
     changed.lens = "different lens"
     engine.observe(changed, at: now)
     now += 0.0858
-    engine.complete(runID: action.runID, commandID: 0, outcome: 0, at: now)
+    engine.complete(runID: action.runID, commandID: 0, outcome: .complete, at: now)
     #expect(engine.calibrationTimings.isEmpty)
     #expect(!engine.snapshot(at: now).busy)
     #expect(engine.nextAction(at: now).kind == "idle")
@@ -239,7 +245,7 @@ func rackPreparationGuidanceTracksAcknowledgedSizesWithoutBlockingPlayback(span:
     engine.requestStop(at: now)
     #expect(engine.state(at: now).preparingLens == false)
     now += 0.05
-    engine.complete(runID: first.runID, commandID: 0, outcome: 4, at: now)
+    engine.complete(runID: first.runID, commandID: 0, outcome: .cancelledUnconfirmed, at: now)
     #expect(engine.state(at: now).referenceValid == false)
     #expect(engine.state(at: now).preparationRecommended == false)
 }

@@ -46,6 +46,7 @@ export default defineConfig({
             { label: 'iOS', slug: 'apps/ios' },
             { label: 'Android', slug: 'apps/android' },
             { label: 'Share This Feed', slug: 'guides/share-feed' },
+            { label: 'Multiview', slug: 'guides/multiview' },
             { label: 'Gyro logging for Gyroflow', slug: 'guides/gyro-logging' },
           ],
         },
@@ -106,6 +107,7 @@ export default defineConfig({
         {
           label: 'Release notes',
           items: [
+            { label: '0.3.0', slug: 'releases/0-3-0' },
             { label: '0.2.8', slug: 'releases/0-2-8' },
             { label: '0.2.5', slug: 'releases/0-2-5' },
           ],

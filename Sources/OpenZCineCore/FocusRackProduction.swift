@@ -111,6 +111,8 @@ public struct FocusRackState: Codable, Sendable {
     public var phase: FocusRackPhase = .idle
     public var message = "Connect a camera to set focus marks."
     public var recoveryInstruction: String?
+    /// A native stop or transport outcome left camera readiness unconfirmed.
+    public var reconnectRequired = false
     public var runID: Int64 = 0
     public var program = FocusRackProgram(marks: [], transitions: [.init()])
     public var transition = FocusRackTransition()
@@ -195,7 +197,7 @@ public struct FocusRackState: Codable, Sendable {
                                 : stepPosition != start?.stepPosition
                                     ? "Go to " + from + " first" : nil
             return .init(
-                kind: "run", title: (recording ? "Run " : "Rehearse ") + from + "→" + to,
+                kind: "run", title: (recording ? "Run " : "Rehearse ") + from + " to " + to,
                 enabled: reason == nil, markID: from, detail: playbackDetail(for: timed),
                 disabledReason: reason)
         }
@@ -225,7 +227,7 @@ public struct FocusRackObservation: Codable, Sendable {
     public var sessionID: String
     public var connected: Bool
     public var foregroundOwner: Bool
-    public var recording: Bool
+    public var recording: Bool?
     public var frameSequence: Int64?
     public var frameAgeSeconds: Double
     public var focus: FocusRackFocusObservation?
@@ -235,7 +237,7 @@ public struct FocusRackObservation: Codable, Sendable {
 
     /// Supplies actual accepted-frame identity and current lifecycle/control observations.
     public init(
-        sessionID: String, connected: Bool, foregroundOwner: Bool, recording: Bool,
+        sessionID: String, connected: Bool, foregroundOwner: Bool, recording: Bool?,
         frameSequence: Int64?, focus: FocusRackFocusObservation?,
         externalFocusRevision: Int64 = 0, externalFocusIdle: Bool = true,
         frameAgeSeconds: Double = 0, focusResult: String? = nil,

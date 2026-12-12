@@ -8,7 +8,6 @@ import com.opencapture.opencine.appkit.MonitorAssistState
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
-import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -29,25 +28,37 @@ class MonitorAnalysisPanelPlacementTest {
     }
 
     @Test
-    fun `fractional animated insets can fill the viewport without a rounding rejection`() {
-        val viewport = MonitorRect(0f, 0f, 411.42856f, 411.42856f)
-        val inset = 16.14f
-        val safe = MonitorRect(inset, inset, viewport.width - inset, viewport.height - inset)
-        assertTrue(safe.maxX > viewport.maxX)
-        assertTrue(safe.maxY > viewport.maxY)
+    fun `fractional rotation insets keep the reference inside a Pixel 7a viewport`() {
+        val height = 1080f / (420f / 160f)
+        val top = 1.127182f
+        val viewport = MonitorRect(0f, 0f, 900f, height)
+        val safeBounds = MonitorRect(16f, top, 868f, height - top)
+        val layout = MonitorAnalysisPanelLayout(viewport, safeBounds)
+        assertTrue(layout.safeBounds.maxY <= height)
 
-        assertEquals(safe, MonitorAnalysisPanelLayout(viewport, safe).safeBounds)
+        val frame = controlSafeFalseColorReferenceDefaultFrame(
+            feed = MonitorRect(0f, 0f, 900f, 339f),
+            layout = layout,
+        )
+        assertTrue(frame.minX >= safeBounds.minX)
+        assertTrue(frame.minY >= top)
+        assertTrue(frame.maxY <= height)
     }
 
     @Test
-    fun `analysis bounds still reject actual overflow on either axis`() {
-        val viewport = MonitorRect(0f, 0f, 411.42856f, 411.42856f)
-        val inset = 16.14f
-        val safe = MonitorRect(inset, inset, viewport.width - inset, viewport.height - inset)
-        for (overflow in listOf(safe.copy(width = Math.nextUp(safe.width)),
-            safe.copy(height = Math.nextUp(safe.height)))) {
-            assertFailsWith<IllegalArgumentException> { MonitorAnalysisPanelLayout(viewport, overflow) }
-        }
+    fun `bounds during rotation keep their visible intersection`() {
+        val viewport = MonitorRect(0f, 0f, 900f, 411f)
+        val layout = MonitorAnalysisPanelLayout(viewport, MonitorRect(16f, 24f, 868f, 850f))
+
+        assertEquals(MonitorRect(16f, 24f, 868f, 387f), layout.safeBounds)
+    }
+
+    @Test
+    fun `a reference filling fractional safe bounds can still be positioned`() {
+        val safeBounds = MonitorRect(0.1f, 0.2f, 12f, 8f)
+        val panel = MonitorRect(0f, 0f, 264f, 52f)
+
+        assertEquals(safeBounds, clampScopeFrame(panel, safeBounds))
     }
 
     @Test

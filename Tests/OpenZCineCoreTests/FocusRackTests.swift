@@ -26,7 +26,7 @@ private func probeWithMarks(delay: Double = 0, duration: Double = 1) throws -> F
         probe.observe(rackContext(at: now), at: now)
         try probe.nudge(towardNear: false, at: now)
         let action = probe.nextAction(at: now)
-        probe.complete(runID: action.runID, commandID: 0, outcome: 0, at: now + 0.01)
+        probe.complete(runID: action.runID, commandID: 0, outcome: .complete, at: now + 0.01)
     }
     probe.observe(rackContext(at: 0.3), at: 0.3)
     try probe.capture(markID: "B", at: 0.3)
@@ -38,7 +38,7 @@ private func probeWithMarks(delay: Double = 0, duration: Double = 1) throws -> F
     probe.observe(rackContext(), at: 0)
     try probe.nudge(towardNear: false, at: 0)
     let first = probe.nextAction(at: 0)
-    probe.complete(runID: first.runID, commandID: 0, outcome: 0, at: 0.001)
+    probe.complete(runID: first.runID, commandID: 0, outcome: .complete, at: 0.001)
     try probe.nudge(towardNear: false, at: 0.002)
     #expect(probe.nextAction(at: 0.002).kind == "wait")
     #expect(probe.nextAction(at: 0.079).kind == "wait")
@@ -50,12 +50,12 @@ private func probeWithMarks(delay: Double = 0, duration: Double = 1) throws -> F
     var probe = try probeWithMarks(duration: 0.27)
     try probe.run(reverse: true, at: 0.3)
     let first = probe.nextAction(at: 0.3)
-    probe.complete(runID: first.runID, commandID: 0, outcome: 0, at: 0.45)
+    probe.complete(runID: first.runID, commandID: 0, outcome: .complete, at: 0.45)
     #expect(probe.nextAction(at: 0.45).kind == "wait")
     #expect(probe.nextAction(at: 0.52).kind == "wait")
     let second = probe.nextAction(at: 0.531)
     #expect(second.kind == "drive")
-    probe.complete(runID: second.runID, commandID: 1, outcome: 0, at: 0.54)
+    probe.complete(runID: second.runID, commandID: 1, outcome: .complete, at: 0.54)
     #expect(probe.nextAction(at: 0.61).kind == "wait")
     #expect(probe.nextAction(at: 0.66).kind == "wait")
     #expect(probe.nextAction(at: 0.662).kind == "drive")
@@ -67,7 +67,7 @@ private func probeWithMarks(delay: Double = 0, duration: Double = 1) throws -> F
     probe.observe(rackContext(at: 0.8), at: 0.8)
     let first = probe.nextAction(at: 0.8)
     #expect(first.kind == "drive")
-    probe.complete(runID: first.runID, commandID: 0, outcome: 0, at: 0.9)
+    probe.complete(runID: first.runID, commandID: 0, outcome: .complete, at: 0.9)
     #expect(first.signedPulses == -24)
     #expect(probe.snapshot(at: 0.9).stepPosition == 0)
     #expect(probe.nextAction(at: 0.9).kind == "idle")
@@ -111,7 +111,7 @@ private func probeWithMarks(delay: Double = 0, duration: Double = 1) throws -> F
     var replacement = rackContext(at: 0.1)
     replacement.sessionID = "replacement"
     probe.observe(replacement, at: 0.1)
-    probe.complete(runID: action.runID, commandID: 0, outcome: 4, at: 0.2)
+    probe.complete(runID: action.runID, commandID: 0, outcome: .cancelledUnconfirmed, at: 0.2)
     try probe.reset(at: 0.2)
     replacement.frameTimestamp = 0.3
     probe.observe(replacement, at: 0.3)
@@ -124,7 +124,7 @@ private func probeWithMarks(delay: Double = 0, duration: Double = 1) throws -> F
     try probe.nudge(towardNear: false, at: 0)
     let first = probe.nextAction(at: 0)
     probe.requestStop(at: 0.01)
-    probe.complete(runID: first.runID, commandID: 0, outcome: 4, at: 0.02)
+    probe.complete(runID: first.runID, commandID: 0, outcome: .cancelledUnconfirmed, at: 0.02)
     probe.observe(rackContext(at: 0.03), at: 0.03)
     #expect(throws: FocusRackError.reconnectRequired) { try probe.reset(at: 0.03) }
     #expect(probe.snapshot(at: 0.03).recoveryInstruction == "Reconnect camera, then reset marks.")
@@ -183,13 +183,15 @@ private func probeWithMarks(delay: Double = 0, duration: Double = 1) throws -> F
     #expect(stopping.phase == "stopping")
     #expect(stopping.message == "External focus changed.")
     #expect(probe.nextAction(at: 0.33).kind == "idle")
-    probe.complete(runID: command.runID, commandID: 0, outcome: 0, at: 0.4)
+    probe.complete(runID: command.runID, commandID: 0, outcome: .complete, at: 0.4)
     #expect(probe.snapshot(at: 0.4).stepPosition == nil)
     #expect(probe.nextAction(at: 0.4).kind == "idle")
 }
 
-@Test(arguments: [4, 5])
-func rackRepeatedInvalidationPreservesUnconfirmedNativeRecovery(outcome: Int) throws {
+@Test(arguments: [NikonFocusRackDriveOutcome.cancelledUnconfirmed, .uncertain])
+func rackRepeatedInvalidationPreservesUnconfirmedNativeRecovery(outcome: NikonFocusRackDriveOutcome)
+    throws
+{
     var probe = try FocusRackEngine()
     probe.observe(rackContext(), at: 0)
     try probe.nudge(towardNear: false, at: 0)
@@ -201,6 +203,7 @@ func rackRepeatedInvalidationPreservesUnconfirmedNativeRecovery(outcome: Int) th
     let repeated = probe.snapshot(at: 0.21)
     #expect(repeated.phase == failed.phase)
     #expect(repeated.message == failed.message)
+    #expect(!FocusControlModePolicy.canChange(rack: probe.state(at: 0.21)))
     #expect(repeated.message.contains("Reconnect"))
     #expect(repeated.recoveryInstruction == "Reconnect camera, then reset marks.")
     #expect(throws: FocusRackError.reconnectRequired) { try probe.reset(at: 0.21) }
@@ -214,7 +217,7 @@ func rackRepeatedInvalidationPreservesUnconfirmedNativeRecovery(outcome: Int) th
     let command = probe.nextAction(at: 0)
     #expect(probe.snapshot(at: 0).stepPosition == 0)
     #expect(throws: FocusRackError.movementPending) { try probe.capture(markID: "B", at: 0) }
-    probe.complete(runID: command.runID, commandID: 0, outcome: 0, at: 0.05)
+    probe.complete(runID: command.runID, commandID: 0, outcome: .complete, at: 0.05)
     #expect(probe.snapshot(at: 0.05).stepPosition == 1)
     #expect(throws: FocusRackError.freshFrameRequired) { try probe.capture(markID: "B", at: 0.05) }
     probe.observe(rackContext(at: 0.1), at: 0.1)
@@ -251,7 +254,7 @@ func rackRepeatedInvalidationPreservesUnconfirmedNativeRecovery(outcome: Int) th
     probe.requestStop(at: 0.31)
     #expect(probe.snapshot(at: 0.31).phase == "stopping")
     #expect(probe.nextAction(at: 0.32).kind == "idle")
-    probe.complete(runID: command.runID, commandID: 0, outcome: 3, at: 0.4)
+    probe.complete(runID: command.runID, commandID: 0, outcome: .cancelledReady, at: 0.4)
     #expect(probe.snapshot(at: 0.4).stepPosition == nil)
     #expect(!probe.snapshot(at: 0.4).canCapture)
     #expect(throws: FocusRackError.referenceUnavailable) {
@@ -267,7 +270,7 @@ func rackRepeatedInvalidationPreservesUnconfirmedNativeRecovery(outcome: Int) th
     try probe.run(reverse: true, at: 0.3)
     let command = probe.nextAction(at: 0.3)
     probe.requestStop(at: 0.31)
-    probe.complete(runID: command.runID, commandID: 0, outcome: 0, at: 0.35)
+    probe.complete(runID: command.runID, commandID: 0, outcome: .complete, at: 0.35)
     #expect(probe.snapshot(at: 0.35).phase == "stopped")
     #expect(probe.snapshot(at: 0.35).stepPosition == 2)
     #expect(probe.nextAction(at: 0.8).kind == "idle")
@@ -278,22 +281,27 @@ func rackRepeatedInvalidationPreservesUnconfirmedNativeRecovery(outcome: Int) th
     probe.observe(rackContext(), at: 0)
     try probe.nudge(towardNear: false, at: 0)
     let command = probe.nextAction(at: 0)
-    probe.complete(runID: command.runID - 1, commandID: 0, outcome: 0, at: 0.01)
+    probe.complete(runID: command.runID - 1, commandID: 0, outcome: .complete, at: 0.01)
     #expect(probe.snapshot(at: 0.01).busy)
-    probe.complete(runID: command.runID, commandID: 0, outcome: 2, at: 0.02)
+    probe.complete(runID: command.runID, commandID: 0, outcome: .stepTooSmall, at: 0.02)
     #expect(probe.snapshot(at: 0.02).stepPosition == 0)
     #expect(probe.snapshot(at: 0.02).phase == "stepTooSmall")
 }
 
 @Test func rackRefusalDoesNotRetryButUnknownMovementLosesReference() throws {
-    for outcome in [1, 4, 5, 0x12019] {
+    for outcome in [
+        NikonFocusRackDriveOutcome.endOfTravel, .cancelledUnconfirmed, .uncertain,
+        .activationRejected(0x2019),
+    ] {
         var probe = try FocusRackEngine()
         probe.observe(rackContext(), at: 0)
         try probe.nudge(towardNear: false, at: 0)
         let command = probe.nextAction(at: 0)
         probe.complete(runID: command.runID, commandID: 0, outcome: outcome, at: 0.1)
         #expect(probe.nextAction(at: 0.2).kind == "idle")
-        #expect(probe.snapshot(at: 0.2).stepPosition == (outcome >= 0x10000 ? 0 : nil))
+        #expect(
+            probe.snapshot(at: 0.2).stepPosition
+                == (outcome == .activationRejected(0x2019) ? 0 : nil))
     }
 }
 
@@ -303,7 +311,7 @@ func rackRepeatedInvalidationPreservesUnconfirmedNativeRecovery(outcome: Int) th
     probe.observe(rackContext(at: 0.6), at: 0.6)
     let first = probe.nextAction(at: 0.6)
     #expect(first.kind == "drive")
-    probe.complete(runID: first.runID, commandID: 0, outcome: 0, at: 0.61)
+    probe.complete(runID: first.runID, commandID: 0, outcome: .complete, at: 0.61)
     #expect(probe.nextAction(at: 0.7).kind == "wait")
     #expect(probe.snapshot(at: 0.7).busy)
     #expect(probe.snapshot(at: 0.7).stepPosition == 2)
@@ -356,7 +364,7 @@ func rackRepeatedInvalidationPreservesUnconfirmedNativeRecovery(outcome: Int) th
     var probe = try probeWithMarks()
     try probe.nudge(towardNear: true, at: 0.3)
     let command = probe.nextAction(at: 0.3)
-    probe.complete(runID: command.runID, commandID: 0, outcome: 0, at: 0.31)
+    probe.complete(runID: command.runID, commandID: 0, outcome: .complete, at: 0.31)
     probe.observe(rackContext(at: 0.4), at: 0.4)
     try probe.capture(markID: "A", at: 0.4)
     #expect(probe.snapshot(at: 0.4).marks.map(\.stepPosition) == [2, 3])
@@ -425,7 +433,7 @@ func rackSetupUsesIdenticalAcknowledgedChunks(towardNear: Bool, steps: Int) thro
         #expect(action.signedPulses == sign * 16)
         #expect(probe.snapshot(at: time).stepPosition == sign * index)
         #expect(probe.nextAction(at: time).kind == "idle")
-        probe.complete(runID: action.runID, commandID: index, outcome: 0, at: time + 0.03)
+        probe.complete(runID: action.runID, commandID: index, outcome: .complete, at: time + 0.03)
         #expect(probe.snapshot(at: time + 0.03).stepPosition == sign * (index + 1))
         if index < steps - 1 {
             #expect(probe.nextAction(at: time + 0.039).kind == "wait")
@@ -452,27 +460,33 @@ func rackSetupRejectsUnboundedStepCounts(steps: Int) throws {
     #expect(probe.snapshot(at: 0).stepPosition == 0)
 }
 
-@Test(arguments: [0, 2, 3, 0x12019], [10, 100])
-func rackSetupHaltsWithoutLosingAcknowledgedPrefix(outcome: Int, steps: Int) throws {
+@Test(
+    arguments: [
+        NikonFocusRackDriveOutcome.complete, .stepTooSmall, .cancelledReady,
+        .activationRejected(0x2019),
+    ], [10, 100])
+func rackSetupHaltsWithoutLosingAcknowledgedPrefix(outcome: NikonFocusRackDriveOutcome, steps: Int)
+    throws
+{
     var probe = try FocusRackEngine(configuration: .init(pulsesPerStep: 16, commandInterval: 0.01))
     probe.observe(rackContext(), at: 0)
     try probe.nudge(towardNear: false, steps: steps, at: 0)
     for index in 0..<2 {
         let time = Double(index) * 0.06
         let action = probe.nextAction(at: time)
-        probe.complete(runID: action.runID, commandID: index, outcome: 0, at: time + 0.03)
+        probe.complete(runID: action.runID, commandID: index, outcome: .complete, at: time + 0.03)
     }
-    if outcome == 0 {
+    if outcome == .complete {
         probe.requestStop(at: 0.1)
     } else {
         let third = probe.nextAction(at: 0.12)
         #expect(third.signedPulses == 16)
-        if outcome == 3 { probe.requestStop(at: 0.13) }
+        if outcome == .cancelledReady { probe.requestStop(at: 0.13) }
         probe.complete(runID: third.runID, commandID: 2, outcome: outcome, at: 0.15)
     }
     #expect(probe.nextAction(at: 0.3).kind == "idle")
     let snapshot = probe.snapshot(at: 0.3)
-    #expect(snapshot.stepPosition == (outcome == 3 ? nil : 2))
+    #expect(snapshot.stepPosition == (outcome == .cancelledReady ? nil : 2))
     #expect(snapshot.completedSteps == 2)
     #expect(snapshot.phase != "complete")
 }
@@ -487,7 +501,7 @@ func rackSetupStopKeepsOnlyTheCompletedPrefix(towardNear: Bool, steps: Int) thro
         let action = probe.nextAction(at: time)
         #expect(action.kind == "drive")
         if index == 2 { probe.requestStop(at: time + 0.01) }
-        probe.complete(runID: action.runID, commandID: index, outcome: 0, at: time + 0.03)
+        probe.complete(runID: action.runID, commandID: index, outcome: .complete, at: time + 0.03)
     }
     #expect(probe.nextAction(at: 1).kind == "idle")
     let snapshot = probe.snapshot(at: 1)
@@ -510,7 +524,7 @@ func rackSetupStopKeepsOnlyTheCompletedPrefix(towardNear: Bool, steps: Int) thro
         probe.observe(rackContext(at: time), at: time)
         try probe.nudge(towardNear: false, at: time)
         let action = probe.nextAction(at: time)
-        probe.complete(runID: action.runID, commandID: 0, outcome: 0, at: time + 0.001)
+        probe.complete(runID: action.runID, commandID: 0, outcome: .complete, at: time + 0.001)
     }
     probe.observe(rackContext(at: 0.8), at: 0.8)
     try probe.capture(markID: "B", at: 0.8)
@@ -527,7 +541,7 @@ func rackWarnsAboutFinalTimingWhileCompletingTheAcknowledgedEndpoint(completedAt
         let action = probe.nextAction(at: time)
         #expect(action.kind == "drive")
         probe.complete(
-            runID: action.runID, commandID: index, outcome: 0,
+            runID: action.runID, commandID: index, outcome: .complete,
             at: index == 2 ? completedAt : time + 0.01)
     }
     let result = probe.snapshot(at: completedAt)
@@ -548,7 +562,7 @@ func rackWarnsAboutFinalTimingWhileCompletingTheAcknowledgedEndpoint(completedAt
         let action = probe.nextAction(at: time)
         if index == 2 { probe.requestStop(at: time + 0.01) }
         probe.complete(
-            runID: action.runID, commandID: index, outcome: 0,
+            runID: action.runID, commandID: index, outcome: .complete,
             at: index == 2 ? 1.6 : time + 0.01)
     }
     let result = probe.snapshot(at: 1.6)
@@ -590,7 +604,8 @@ private func denseRackProbe(nativeDuration: Double) throws -> (FocusRackEngine, 
             let action = probe.nextAction(at: time)
             #expect(action.kind == "drive")
             probe.complete(
-                runID: action.runID, commandID: index, outcome: 0, at: time + nativeDuration)
+                runID: action.runID, commandID: index, outcome: .complete, at: time + nativeDuration
+            )
             time += nativeDuration + 0.010001
             probe.observe(rackContext(at: time), at: time)
         }
@@ -622,7 +637,7 @@ func rackDenseSixteenPulseProfileUsesMeasuredPeakCadence(nativeDuration: Double)
             }
             time += nativeDuration
             previousCompletion = time
-            probe.complete(runID: action.runID, commandID: commands, outcome: 0, at: time)
+            probe.complete(runID: action.runID, commandID: commands, outcome: .complete, at: time)
             commands += 1
         } else if action.kind == "readSafety" {
             let started = time
@@ -715,7 +730,7 @@ func rackTimingRejectsInvalidDurationsAtomically(duration: Double) throws {
     try engine.nudge(towardNear: false, at: 0.4)
     let drive = engine.nextAction(at: 0.4)
     #expect(drive.kind == "drive")
-    engine.complete(runID: drive.runID, commandID: 0, outcome: 0, at: 0.41)
+    engine.complete(runID: drive.runID, commandID: 0, outcome: .complete, at: 0.41)
     changed.frameTimestamp = 0.5
     changed.safetyTimestamp = 0.5
     engine.observe(changed, at: 0.5)

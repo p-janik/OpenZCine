@@ -1,26 +1,27 @@
 New and changed
 
-- Focus offers Native AF for saved subjects and Timed Rack for A/B moves. Native AF uses camera g6 speed. Timed Rack shows requested and expected times; Prepare lens measures timing with recording stopped.
-- Shared camera setup offers USB-C, camera Wi-Fi, Wi-Fi and Hotspot. DISP 3 has a REC chip, large timecode and setting tiles; tap to change, hold and drag to reorder.
-- Media has a staggered grid with upright portrait photos, live transfer speed, Exit selection and edge-to-edge zoom. Full Resolution Caching keeps played clips downloading after closing and marks them CACHED.
-- Tap storage for space, percentage or time; SHOTS shows a short count. FPS reads LINK until the first picture. Press and slide any value to change it. Landscape Photo puts setup values in the top corner and focus recenter in the picture corner.
-- Instant review reads RAW previews, appears sooner for RAW, JPEG and RAW+JPEG in every exposure mode, and RAW+JPEG reviews turn sharp.
-- Experimental gyro logging adds ring calibration, IBIS and Electronic VR setup and restore, mount-move warnings and a shareable Gyroflow log per take.
+- Live stream to YouTube, Twitch, Facebook, Instagram or your own server (Settings > Sharing > Live stream), and Multiview for up to four Z bodies (grid icon in Your cameras); watchers of a shared feed follow its LUT. iPad: the HDMI pill picks a USB HDMI capture device. Untested on real hardware.
+- Camera presets (Settings > Controls) recall exposure and white balance, Mode leads the video strip (not in R3D NE) and an EV chip after IRIS sets exposure compensation in the body's own steps. Tint has a Reset button, formats tell DCI 4K from UHD 4K and name slow motion (×4, ×5), Wind and Atten switch with one tap, Aperture greys out where the camera sets it and PROFILE lists custom Picture Controls by name.
+- Refused settings and takes say why: settings in amber, record problems in red; tap a grey tile to see why. A Zf or Z fc offers Remote Mode for dial values.
+- The LUT preview is on from a fresh install, and Exposure pulls the picture before the LUT. False colour and zebra take turns, zebra can stripe 18% grey (Mid grey), LIGHTS shows lamps, posts or both, the histogram shades crush, mid grey and clip, and scopes get Opacity, pinch to resize and double-tap to reset.
+- The red recording border is back (Settings > Display > Panel), and GUIDES add Action and Title safe. The tool tray adds AF, ROT and TURN; playback ROT turns vertical clips; the LUT split divider drags. A link lost mid-take says the camera is still rolling.
+- Media adds a session filter, Follow Latest to open each new shot, a Date choice per shoot day, and Shape and Rating filters (stars set in the app). Photos swipe, zoom to 8x and show shooting data (info button); clip details show codec and bit rate. 100p and 120p clips also play at 48 to 60 fps, and Desqueeze adds 1.25x. Untested on camera hardware.
 
 Fixes
 
-- Live View stays smooth after connecting, warm restarts and Quality Bias changes, preserving readouts and timecode frames. Diagnostics separate video, decoding and display interruptions.
-- Background recovery keeps your stills or video mode. A dozing camera gets a wait of up to about 20 s; half-press the shutter. Starting live view no longer freezes; a connect without live view ends after about 40 s with Try again.
-- Take Over asks first; the phone losing the camera stops reconnecting. Refused Wi-Fi joins offer Settings and retry; abandoned connections stop.
-- Auto ISO shows its limit, camera-owned values are dimmed and locked, hold SHUTTER to toggle its lock, and Reading camera settings shows at startup.
-- Photo turns LUTs and cinema tools off; video restores them. Shots and photos follow the stills card; CL/CH tap takes one photo and hold takes a burst. Wide-clip LUTs and scopes keep correct brightness, including Log3G10 grey.
-- Sharing treats photos as photos and finishes clip copies, including clips left mid-download. Leaving playback no longer drops Wi-Fi; a silent camera is named. Playback stays paused after Share or return. Download from RED opens over playback. GYRO avoids screen lock.
-- Closing Focus restores settings when idle and preserves manual changes. Timed pulls warn on overruns; Stop and safety checks remain. Focus recovers after Settings and reopening. VoiceOver skips covered controls; setup asks for Local Network at its own step.
+- SDR and HLG get their own false colour, zebra, scopes and middle grey (an unknown tone reads as N-Log), and in N-Log the highlight zebra can go above 234.
+- The LUT starts on the look the recording needs (none for SDR or HLG); Auto in the LUT list returns to it.
+- VoiceOver reads the monitor's header readouts once.
+- Z 5, Z 6, Z 7 and Z 50: the record button no longer falls back to standby during a take.
+- Opening Media on a large card, or after swapping cards, no longer freezes the app.
+- Z 9, Z 8, Z 6III, Z 5II and Zf: ISO offers the body's own range, low and Hi values included.
+- Leaving the app while recording no longer stops the camera's own live view.
+- While rolling, the record time left comes from the camera (1h25m past an hour), and DISP 3 shows each card's free space and switches the video card slot with a tap.
 
 What to test
 
-- Save Native AF subjects and try both directions, including low contrast. For Timed Rack, set sharp A/B marks, Prepare lens while stopped, then compare 1, 3 and 6 second targets both ways. Check sharpness and steps; try Pause, Resume, Stop, lock, return from Settings and reopening during restore. Two lenses have been tried; more testing is needed.
-- Rotate and inspect DISP 3, FPS, timecode, storage and Photo SHOTS. Try RAW, JPEG and RAW+JPEG review in A, S, M and P; CL/CH tap then hold. Check the stills card and Photo/video LUT behavior.
-- On a full card, scroll, select and cache clips; check transfer speed, portrait photos, playback scopes and a wide Log3G10 clip. Verify CACHED after background download. With no RED LUTs stored, open Download from RED over a clip.
-- Test doze/wake, cancelled Wi-Fi retry and two-phone Take Over. Change Quality Bias, background and return; use Share Diagnostics if the picture drops out.
-- Mount the phone rigidly, enable gyro logging and calibrate. Record short and long takes, check mount-move handling, share logs to Gyroflow and confirm IBIS and Electronic VR restore.
+- Go live over USB-C, a shared Wi-Fi network or the phone's hotspot, and record in Multiview with two or more bodies. A watcher should follow the broadcaster's LUT. iPad: replug a USB HDMI capture device: the picture should return.
+- Z 5, Z 6, Z 7 or Z 50: the record button should follow the camera, and a full card should dim it with a reason in red. Audio meters, timecode, level and photo AF area should show; a Z 6II, Z 7II, Z 30 or Z fc should name its people and animal AF areas. Z 9, Z 8, Z 6III, Z 5II or Zf: ISO should reach the lowest and Hi values. Zf or Z fc: ISO or shutter should offer Remote Mode. ZR: switch Mode in H.265 and R3D NE, and change EV in A.
+- Recall a preset after changing those values on the camera. With FALSE on, a grey card should read middle grey in SDR, HLG and N-Log. Bright N-Log with a matching Exposure pull should look normal. On a zoom the lens line should read like "24-70mm f/2.8 · 35mm" and follow the zoom ring.
+- A red frame should surround the monitor during a take. Leave the app mid-take: the camera should keep rolling and the monitor reconnect after it. Try the tray's AF, ROT and TURN chips and drag the LUT split divider.
+- Open a photo from Media, swipe through shots and a burst, zoom to 8x and open the info panel. Check a clip's Codec and Bit rate.

@@ -111,7 +111,8 @@ private func settleCalibrationTest(
             pulses.append(try #require(action.signedPulses))
             now += cost
             engine.complete(
-                runID: action.runID, commandID: try #require(action.commandID), outcome: 0, at: now)
+                runID: action.runID, commandID: try #require(action.commandID), outcome: .complete,
+                at: now)
             now += 0.001
         } else if action.kind == "readSafety" {
             let started = now
@@ -156,7 +157,7 @@ private func settleCalibrationTest(
             #expect(engine.snapshot(at: now).marks == marks)
         }
     }
-    #expect(engine.state(at: now).calibration?.detail == "One pass A→B · recording stopped")
+    #expect(engine.state(at: now).calibration?.detail == "One pass A to B · recording stopped")
     // Reset clears relative positions, but the same saved evidence can be merged again.
     try engine.reset(at: now)
     #expect(engine.calibrationTimings.isEmpty)
@@ -171,7 +172,7 @@ private func settleCalibrationTest(
     engine.restoreCalibration(savedCalibration, at: 1)
     #expect(engine.calibrationTimings.isEmpty)
     let action = engine.nextAction(at: 1)
-    engine.complete(runID: action.runID, commandID: 0, outcome: 4, at: 1.01)
+    engine.complete(runID: action.runID, commandID: 0, outcome: .cancelledUnconfirmed, at: 1.01)
     engine.observe(calibrationContext(1.02), at: 1.02)
     engine.restoreCalibration(savedCalibration, at: 1.02)
     #expect(engine.calibrationTimings.isEmpty)
@@ -191,7 +192,7 @@ private func settleCalibrationTest(
         focalLength: calibrationKey.focalLength, focusMode: calibrationKey.focusMode,
         focusArea: calibrationKey.focusArea, focusSubject: calibrationKey.focusSubject)
     engine.bindCalibrationKey(newKey, at: 1.01)
-    engine.complete(runID: action.runID, commandID: 0, outcome: 0, at: 1.02)
+    engine.complete(runID: action.runID, commandID: 0, outcome: .complete, at: 1.02)
     #expect(engine.calibrationTimings.isEmpty)
     #expect(engine.snapshot(at: 1.02).stepPosition == nil)
     #expect(!engine.snapshot(at: 1.02).busy)

@@ -2,7 +2,11 @@ package com.opencapture.openzcine
 
 import com.opencapture.monitorui.MonitorAssistTool
 import com.opencapture.monitorui.MonitorGuideAspect
+import com.opencapture.monitorui.MonitorGuideSafeAreas
+import com.opencapture.monitorui.MonitorGuideSafeAreaKind
+import com.opencapture.monitorui.MonitorGuideSafeArea
 import com.opencapture.monitorui.MonitorGuideGeometry
+import com.opencapture.monitorui.MonitorGuideStyle
 import com.opencapture.monitorui.MonitorScopeRect
 import com.opencapture.opencine.appkit.MonitorAssistState
 import com.opencapture.opencine.media.MonitorDesqueezeDirection
@@ -131,6 +135,50 @@ class FramingAssistsTest {
         assertFalse(clean.drawsDiagonalGrid)
         assertFalse(clean.drawsCenterCrosshair)
         assertEquals(live.presentationRect, clean.presentationRect)
+    }
+
+    @Test
+    fun `safe areas from the shared options ride the visible guide frames only`() {
+        val state = MonitorAssistState(pinnedNames = emptySet())
+        state.syncVisible(setOf(MonitorAssistTool.GUIDES))
+        state.selectedGuides = setOf(MonitorGuideAspect.CINEMA)
+        state.updateGuideSafeAreas(
+            MonitorGuideSafeAreas.STANDARD.withOn(MonitorGuideSafeAreaKind.ACTION, true)
+                .withPercent(MonitorGuideSafeAreaKind.ACTION, 85),
+        )
+        val shown =
+            localFramingRenderPlan(1_920f, 1_080f, state.framing(state::isOn, MonitorLevelStyle.HORIZON))
+        assertEquals(listOf(MonitorGuideSafeArea(MonitorGuideSafeAreaKind.ACTION, 85)), shown.guideSafeAreas.drawn)
+
+        state.toggle(MonitorAssistTool.GUIDES)
+        val hidden =
+            localFramingRenderPlan(1_920f, 1_080f, state.framing(state::isOn, MonitorLevelStyle.HORIZON))
+        assertTrue(hidden.guides.isEmpty())
+        assertTrue(hidden.guideSafeAreas.drawn.isEmpty())
+    }
+
+    /** OpenCine#465: the shared guide style, taking frame and 4x4 grid reach the Z overlay. */
+    @Test
+    fun `guide style taking frame and four by four grid ride the shared options`() {
+        val state = MonitorAssistState(pinnedNames = emptySet())
+        state.syncVisible(setOf(MonitorAssistTool.GUIDES, MonitorAssistTool.GRID))
+        state.toggleGuide(MonitorGuideAspect.WIDE)
+        state.toggleGuide(MonitorGuideAspect.HD)
+        state.setGridOption(thirds = false, phi = false, diagonal = false)
+        state.updateGridFourByFour(true)
+        val style = MonitorGuideStyle(opacity = 50, maskOpacity = 75, frameScale = 90)
+        state.updateGuideStyle(style)
+        val plan = localFramingRenderPlan(1_920f, 1_080f, state.framing(state::isOn, MonitorLevelStyle.HORIZON))
+        assertEquals(MonitorGuideAspect.HD, plan.primaryGuide)
+        assertEquals(style, plan.guideStyle)
+        assertTrue(plan.drawsFourByFourGrid)
+        assertFalse(plan.drawsRuleOfThirds)
+
+        state.toggle(MonitorAssistTool.GRID)
+        state.toggle(MonitorAssistTool.GUIDES)
+        val hidden = localFramingRenderPlan(1_920f, 1_080f, state.framing(state::isOn, MonitorLevelStyle.HORIZON))
+        assertFalse(hidden.drawsFourByFourGrid)
+        assertNull(hidden.primaryGuide)
     }
 
     @Test

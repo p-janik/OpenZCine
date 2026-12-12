@@ -13,10 +13,6 @@ and the current [Focus Rack workflow](../focus-racks.md).
   The operator judged the subsequent Mac USB source comparison much better in both directions.
   This is evidence for that lens, scene and transport. The current generic measured planner
   removes its duration-specific family preference and requires fresh recorded qualification.
-- Native AF-F with Auto-area AF produced source-reviewed smooth transitions when targeted from
-  the iPhone. The low-contrast near subject sometimes required retries. The camera's g6 AF speed
-  controls its transition; Native AF does not promise an exact requested duration or acquisition
-  of every subject.
 - A six-second Timed Rack regression terminated after early successful commands when a
   maintenance-read timing budget was exceeded. Timing-only overruns now extend the schedule and
   warn. Offline coverage checks completion with serialized safety reads; fresh recorded acceptance
@@ -28,7 +24,7 @@ the normal production modes and controls; see the workflow for setup and interru
 
 ## Remaining physical acceptance
 
-Use the same actual lens, zoom, scene and transport for each comparison. Review the original
+Use standard polling and the same actual lens, zoom, scene and transport for each comparison. Review the original
 recording at normal speed and verify sharp endpoints. Host command timing is supporting evidence,
 not optical acceptance.
 
@@ -37,7 +33,9 @@ not optical acceptance.
   mixed preparation commands as well as after the recorded pulls.
 - Repeat round trips and check endpoint drift, smoothness and timing warnings over longer runs.
 - Exercise Pause/Resume, Stop, recording stop and connection loss, including a pending safety read.
-- Verify Native AF acquisition and target selection on subjects with different contrast.
+- Switch between PULL, SEQ and TIMED. Check that only one mode can move the lens. Lock during
+  countdown and during a pull. Verify cancellation before the first move, Pause and Stop under
+  lock during a move, and no restart after unlocking.
 - Check automatic AF setup and restoration after close, preserving manual changes and deferring
   restoration while recording or focus movement is active.
 - Extend coverage to other lens/zoom combinations and USB/Wi-Fi transports.

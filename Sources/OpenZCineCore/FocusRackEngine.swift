@@ -63,7 +63,7 @@ public struct FocusRackContext: Codable, Equatable, Sendable {
     public var focusSettled: Bool?
     public var lens: String?
     public var focalLength: String?
-    public var recording: Bool
+    public var recording: Bool?
     public var frameSequence: Int64?
     public var focusArea: String?
     public var focusSubject: String?
@@ -73,7 +73,7 @@ public struct FocusRackContext: Codable, Equatable, Sendable {
         sessionID: String, connected: Bool, movieMode: Bool, foregroundOwner: Bool,
         focusMode: String?, focus: FocusRackFocusObservation?, frameTimestamp: Double?,
         safetyTimestamp: Double? = nil, focusSettled: Bool? = nil, lens: String?,
-        focalLength: String?, recording: Bool, frameSequence: Int64? = nil,
+        focalLength: String?, recording: Bool?, frameSequence: Int64? = nil,
         focusArea: String? = nil, focusSubject: String? = nil
     ) {
         self.sessionID = sessionID
@@ -257,8 +257,8 @@ public struct FocusRackEngine: Sendable {
         }
         if observation.unavailableReason(at: timestamp) != nil {
             requestStop(at: timestamp)
-        } else if preparingLens && observation.recording
-            || previous?.recording == true && !observation.recording && trajectory != nil
+        } else if preparingLens && observation.recording != false
+            || previous?.recording == true && observation.recording != true && trajectory != nil
         {
             requestStop(at: timestamp)
         }
@@ -274,11 +274,7 @@ public struct FocusRackEngine: Sendable {
     public mutating func reset(at timestamp: Double) throws {
         guard inFlight == nil, trajectory == nil else { throw FocusRackError.movementPending }
         guard context?.focusSettled == true else { throw FocusRackError.movementPending }
-        if let unconfirmedSession,
-            context?.sessionID == unconfirmedSession || context?.connected != true
-        {
-            throw FocusRackError.reconnectRequired
-        }
+        if reconnectRequired { throw FocusRackError.reconnectRequired }
         position = 0
         clearPreparation()
         activeNudge = nil
@@ -357,7 +353,7 @@ public struct FocusRackEngine: Sendable {
     /// Preparation requires recording stopped and never moves beyond either endpoint.
     public mutating func calibrate(at timestamp: Double) throws {
         try requireReady(at: timestamp)
-        guard context?.recording != true else { throw FocusRackError.recordingInProgress }
+        guard context?.recording == false else { throw FocusRackError.recordingInProgress }
         guard marks.count == 2 else {
             throw FocusRackError.marksRequired
         }
@@ -476,15 +472,23 @@ public struct FocusRackEngine: Sendable {
         return idle
     }
 
-    /// Records the additive native rack outcome wire value; stale callbacks are ignored.
+    /// Records the native rack outcome; stale callbacks are ignored.
     public mutating func complete(
-        runID completedRun: Int64, commandID: Int, outcome: Int, at timestamp: Double
+        runID completedRun: Int64, commandID: Int, outcome: NikonFocusRackDriveOutcome,
+        at timestamp: Double
     ) {
         guard completedRun == runID, let command = inFlight, command.id == commandID else { return }
         inFlight = nil
         lastCommandFinishedAt = timestamp
         lastCommandSettledAt = timestamp
-        if outcome == 0 {
+        if outcome != .complete {
+            activeNudge = nil
+            preparingLens = false
+            trajectory = nil
+            finishedAt = timestamp
+        }
+        switch outcome {
+        case .complete:
             if command.configurationRevision == configurationRevision {
                 commandTimings[abs(command.signedStep), default: .init()].record(
                     max(0, timestamp - command.startedAt))
@@ -512,34 +516,28 @@ public struct FocusRackEngine: Sendable {
                 phase = "paused"
                 message = "Paused. Resume continues the remaining move."
             }
-        } else {
-            activeNudge = nil
-            preparingLens = false
-            trajectory = nil
-            finishedAt = timestamp
-            switch outcome {
-            case 2, 6:
-                phase = outcome == 2 ? "stepTooSmall" : "stopped"
-                message =
-                    outcome == 2
-                    ? "The camera could not make this small adjustment."
-                    : "Stopped before activation."
-            case 0x10000...:
-                phase = "refused"
-                message =
-                    "Camera refused activation (\(String(format: "0x%04X", outcome & 0xFFFF)))."
-            default:
-                position = nil
-                if outcome == 4 || outcome == 5 { unconfirmedSession = command.sessionID }
-                phase = outcome == 4 ? "stopUnconfirmed" : "uncertain"
-                message =
-                    switch outcome {
-                    case 3: "Stopped and ready; partial movement is unknown. Reset both marks."
-                    case 4, 5:
-                        "Camera readiness is unconfirmed. Reconnect the camera before resetting marks."
-                    default: "Movement or stop is unconfirmed. Reset both marks."
-                    }
-            }
+        case .stepTooSmall:
+            phase = "stepTooSmall"
+            message = "The camera could not make this small adjustment."
+        case .cancelledBeforeActivation:
+            phase = "stopped"
+            message = "Stopped before activation."
+        case .activationRejected(let code):
+            phase = "refused"
+            message = "Camera refused activation (\(String(format: "0x%04X", code)))."
+        case .cancelledUnconfirmed, .uncertain:
+            position = nil
+            unconfirmedSession = command.sessionID
+            phase = outcome == .cancelledUnconfirmed ? "stopUnconfirmed" : "uncertain"
+            message =
+                "Camera readiness is unconfirmed. Reconnect the camera before resetting marks."
+        case .cancelledReady, .endOfTravel:
+            position = nil
+            phase = "uncertain"
+            message =
+                outcome == .cancelledReady
+                ? "Stopped and ready; partial movement is unknown. Reset both marks."
+                : "The lens reached its limit. Reset both marks."
         }
     }
 
@@ -648,11 +646,14 @@ public struct FocusRackEngine: Sendable {
         }
     }
 
+    private var reconnectRequired: Bool {
+        guard let unconfirmedSession else { return false }
+        return context?.sessionID == unconfirmedSession || context?.connected != true
+    }
+
     private var recoveryInstruction: String? {
         guard position == nil else { return nil }
-        if let unconfirmedSession,
-            context?.sessionID == unconfirmedSession || context?.connected != true
-        {
+        if reconnectRequired {
             return "Reconnect camera, then reset marks."
         }
         return "Reset marks before moving focus."
@@ -956,6 +957,7 @@ public struct FocusRackEngine: Sendable {
         state.phase = FocusRackPhase(rawValue: phase) ?? .failed
         state.message = raw.message
         state.recoveryInstruction = raw.recoveryInstruction
+        state.reconnectRequired = reconnectRequired
         state.runID = runID
         state.program = program
         state.transition = program.transitions[0]
@@ -995,7 +997,7 @@ public struct FocusRackEngine: Sendable {
         caps.canEditTiming = idle
         caps.canReset =
             idle && context?.focusSettled == true && context?.connected == true
-            && (unconfirmedSession == nil || unconfirmedSession != context?.sessionID)
+            && !reconnectRequired
         caps.canPause = trajectory != nil && !pauseRequested && !stopRequested
         caps.canResume = phase == "paused" && ready
         caps.canStop = trajectory != nil || inFlight != nil
@@ -1050,7 +1052,7 @@ public struct FocusRackEngine: Sendable {
             marks.count == 2
         {
             let recording = context?.recording == true
-            let direction = state.transition.fromMark + "→" + state.transition.toMark
+            let direction = state.transition.fromMark + " to " + state.transition.toMark
             let atStart = position == start.stepPosition
             let admissionReason = admissionInstruction ?? "Adjust timing"
             let reason: String? =
@@ -1134,17 +1136,17 @@ public struct FocusRackEngine: Sendable {
         else { return nil }
         let current = marks.first(where: { $0.stepPosition == position })
         let target = marks.first(where: { $0.id != current?.id })
-        let recording = context?.recording == true
+        let stopped = context?.recording == false
         return .init(
             kind: "calibrate", title: "Prepare lens",
-            enabled: ready && idle && current != nil && !recording,
-            detail: recording
+            enabled: ready && idle && current != nil && stopped,
+            detail: !stopped
                 ? "Stop recording before preparing the lens"
                 : current.flatMap { start in
-                    target.map { "One pass \(start.id)→\($0.id) · recording stopped" }
+                    target.map { "One pass \(start.id) to \($0.id) · recording stopped" }
                 }
                     ?? "Go to A or B first",
-            disabledReason: recording
+            disabledReason: !stopped
                 ? "Stop recording before preparing the lens"
                 : current == nil ? "Go to A or B first" : !ready ? "Camera not ready" : nil)
     }

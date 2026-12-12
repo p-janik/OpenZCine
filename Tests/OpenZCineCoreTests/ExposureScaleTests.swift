@@ -252,7 +252,7 @@ struct ExposureScaleTests {
     func r3DMonitoringExpansion() {
         for (iso, expectedClip) in [(200 as UInt32, 145.0), (800, 180.0), (3_200, 215.0)] {
             let mapping = ExposureSignalMapping.camera(
-                codec: "R3D NE", iso: iso, baseISO: "Low")
+                codec: "R3D NE", movieTone: .log3G10, iso: iso, baseISO: "Low")
             #expect(mapping.clipNative == expectedClip)
             #expect(mapping.monitorPercent(signalNative: expectedClip) == 100)
             #expect(mapping.monitorPercent(signalNative: mapping.blackNative) == 0)
@@ -262,15 +262,20 @@ struct ExposureScaleTests {
     @Test("N-Log low ISO clip reductions use Nikon's published native codes")
     func nLogLowISOClips() {
         #expect(
-            ExposureSignalMapping.camera(codec: "N-Log", iso: 200, baseISO: nil).clipNative == 200)
+            ExposureSignalMapping.camera(codec: "N-Log", movieTone: .nLog, iso: 200, baseISO: nil)
+                .clipNative == 200)
         for iso: UInt32 in [400, 500, 640] {
             #expect(
-                ExposureSignalMapping.camera(codec: "N-Log", iso: iso, baseISO: nil).clipNative
+                ExposureSignalMapping.camera(
+                    codec: "N-Log", movieTone: .nLog, iso: iso, baseISO: nil
+                ).clipNative
                     == 230)
         }
         #expect(
             abs(
-                ExposureSignalMapping.camera(codec: "N-Log", iso: 800, baseISO: nil).clipNative
+                ExposureSignalMapping.camera(
+                    codec: "N-Log", movieTone: .nLog, iso: 800, baseISO: nil
+                ).clipNative
                     - 940.0 / 1023.0 * 255) < 0.001)
     }
 
@@ -296,6 +301,39 @@ struct ExposureScaleTests {
         #expect(abs(curve.decode(encodedValue: 1) - 3.774) < 0.01)
     }
 
+    @Test("Rec.709 movie curve hits the BT.709 reference points")
+    func rec709ReferencePoints() {
+        let curve = ExposureToneCurve.rec709
+        #expect(abs(curve.encode(linearLight: 0.18) - 0.4090) < 0.0005)
+        #expect(curve.encode(linearLight: 0) == 0)
+        #expect(abs(curve.encode(linearLight: 1) - 1) < 0.0001)
+        #expect(abs(curve.decode(encodedValue: curve.encode(linearLight: 0.5)) - 0.5) < 0.0001)
+    }
+
+    @Test("SDR and HLG movies are measured on their own display-referred curves")
+    func movieToneMapping() {
+        let sdr = ExposureSignalMapping.camera(
+            codec: "H.265 10-bit", movieTone: .sdr, iso: 800, baseISO: nil)
+        #expect(sdr.curve == .rec709)
+        #expect(sdr.clipNative == 255)
+        #expect(sdr.blackNative == 0)
+        // 18% grey lands where Rec.709 puts it, not at N-Log's ≈31%.
+        #expect(abs(sdr.middleGrayPercent - 40.9) < 0.1)
+        let hlg = ExposureSignalMapping.camera(
+            codec: "ProRes 422 HQ", movieTone: .hlg, iso: 800, baseISO: nil)
+        #expect(hlg.curve == .hlg)
+        #expect(hlg.clipNative == 255)
+        // N-Log keeps its ISO-dependent clip once the body reports the tone.
+        let nLog = ExposureSignalMapping.camera(
+            codec: "N-RAW", movieTone: .nLog, iso: 200, baseISO: nil)
+        #expect(nLog.curve == .nikonNLog)
+        #expect(nLog.clipNative == 200)
+        // No codec, no tone: the shared N-Log fallback.
+        #expect(
+            ExposureSignalMapping.camera(codec: nil, movieTone: nil, iso: nil, baseISO: nil).curve
+                == .nikonNLog)
+    }
+
     @Test("Stills mapping follows the reported tone mode and treats full code as clip")
     func stillsMappingSelection() {
         #expect(ExposureSignalMapping.stills(toneMode: "HLG").curve == .hlg)
@@ -312,11 +350,14 @@ struct ExposureScaleTests {
     @Test("Each camera curve names its shared transfer and ceiling")
     func sharedSignal() {
         let pairs: [(ExposureToneCurve, MonitorTransfer)] = [
-            (.redLog3G10, .log3G10), (.nikonNLog, .nlog), (.srgb, .srgb), (.hlg, .hdr),
+            (.redLog3G10, .log3G10), (.nikonNLog, .nlog), (.rec709, .rec709), (.srgb, .srgb),
+            (.hlg, .hdr),
         ]
         for (curve, transfer) in pairs { #expect(curve.monitorTransfer == transfer) }
         func r3d(_ iso: UInt32) -> Int {
-            ExposureSignalMapping.camera(codec: "R3D NE", iso: iso, baseISO: nil).clipByte
+            ExposureSignalMapping.camera(
+                codec: "R3D NE", movieTone: .log3G10, iso: iso, baseISO: nil
+            ).clipByte
         }
         #expect(r3d(800) == 180)
         #expect(r3d(3200) == 215)
@@ -335,5 +376,57 @@ struct ExposureScaleTests {
             #expect(unit.displayValue(for: percent, mapping: mapping) == code)
         }
         #expect(unit.monitorPercent(fromDisplay: 255, mapping: mapping) == 100)
+    }
+
+    /// Issue #393: N-Log white is assumed to be code 234, so a highlight zebra typed as 245 to
+    /// match the camera snapped back to 234. The highlight threshold now reaches code 255.
+    @Test("A native highlight zebra above N-Log white keeps the typed code")
+    func nativeHighlightZebraReachesAboveNLogWhite() {
+        let mapping = ExposureSignalMapping.camera(
+            codec: "N-Log", movieTone: .nLog, iso: 800, baseISO: nil)
+        #expect(mapping.clipByte == 234)
+        let unit = AssistConfiguration.Zebra.Unit.native
+        for code in [235, 240, 245, 250, 255] {
+            let percent = unit.monitorPercent(fromDisplay: code, mapping: mapping, highlight: true)
+            #expect(percent > 100, "\(code) is above N-Log white")
+            #expect(unit.displayValue(for: percent, mapping: mapping, highlight: true) == code)
+        }
+        for code in [40, 120, 200, 234] {
+            let percent = unit.monitorPercent(fromDisplay: code, mapping: mapping, highlight: true)
+            #expect(percent == unit.monitorPercent(fromDisplay: code, mapping: mapping))
+            #expect(unit.displayValue(for: percent, mapping: mapping, highlight: true) == code)
+        }
+        // Midtone keeps the 0 to 100 axis: a code above white still reads as white.
+        #expect(unit.monitorPercent(fromDisplay: 245, mapping: mapping) == 100)
+        // IRE stays the 0 to 100 black-to-white scale; a threshold above white reads as 100.
+        let above = unit.monitorPercent(fromDisplay: 245, mapping: mapping, highlight: true)
+        let ire = AssistConfiguration.Zebra.Unit.ire
+        #expect(ire.displayValue(for: above, mapping: mapping, highlight: true) == 100)
+    }
+
+    @Test("The highlight mapping reaches code 255 through the headroom above the clip")
+    func highlightMappingReachesTheFullCodeRange() {
+        let mapping = ExposureSignalMapping.camera(
+            codec: "N-Log", movieTone: .nLog, iso: 800, baseISO: nil)
+        let top = 100 + 100 * 0.05 / 0.9  // code 255: the shared zebraHighlightCeilingPercent
+        #expect(abs(mapping.highlightSignalNative(monitorPercent: top) - 255) < 1e-9)
+        #expect(mapping.highlightSignalNative(monitorPercent: 400) == 255)
+        for percent in [0.0, 42, 96, 100] {
+            #expect(
+                mapping.highlightSignalNative(monitorPercent: percent)
+                    == mapping.signalNative(monitorPercent: percent))
+        }
+        for code in [236.0, 245, 255] {
+            let percent = mapping.highlightMonitorPercent(signalNative: code)
+            #expect(percent > 100)
+            #expect(abs(mapping.highlightSignalNative(monitorPercent: percent) - code) < 1e-6)
+        }
+        #expect(
+            mapping.highlightMonitorPercent(signalNative: 200)
+                == mapping.monitorPercent(signalNative: 200))
+        // A display-referred source already clips at 255: there is no headroom.
+        let srgb = ExposureSignalMapping.stills(toneMode: nil)
+        #expect(srgb.highlightSignalNative(monitorPercent: top) == 255)
+        #expect(srgb.highlightMonitorPercent(signalNative: 255) == 100)
     }
 }

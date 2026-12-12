@@ -19,9 +19,16 @@ import java.nio.BufferOverflowException
 import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeoutException
+import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
 import com.opencapture.opencine.nikon.UsbPtpOpenResult
 import com.opencapture.opencine.nikon.UsbPtpTransport
 
@@ -67,6 +74,7 @@ public data class UsbPtpCamera(
 internal fun reopenReadyUsbTransport(
     source: UsbPtpCameraSource,
     hostKey: String,
+    onDiagnosticPhase: (String) -> Unit = {},
 ): UsbPtpOpenResult {
     val camera =
         source.cameras.value.firstOrNull { candidate ->
@@ -75,8 +83,37 @@ internal fun reopenReadyUsbTransport(
             ?: return UsbPtpOpenResult.Rejected(
                 message = "Connect your USB-C camera and approve access, then try again.",
                 diagnosticPhase = "usb.reconnect.notReady",
-            )
+            ).also {
+                // The source records its own open failures; this one never reaches it, and the
+                // session logs only `failed.usb` for a rejected reopen.
+                onDiagnosticPhase(it.diagnosticPhase)
+            }
     return source.open(camera)
+}
+
+/**
+ * Opens [camera] on [dispatcher], never on the caller's (main) thread.
+ *
+ * [UsbPtpCameraSource.open] blocks on USB control transfers: GET_DEVICE_STATUS, and on a busy body
+ * a Device Reset with its settle polls, seconds in all. Run from a camera-row tap it froze the
+ * pairing screen. The open itself is not cancellable (it claims the interface); a caller that
+ * left while it ran gets a cancellation and the transport it no longer wants is closed.
+ */
+internal suspend fun UsbPtpCameraSource.openOffMain(
+    camera: UsbPtpCamera,
+    dispatcher: CoroutineDispatcher = Dispatchers.IO,
+): UsbPtpOpenResult {
+    var opened: UsbPtpOpenResult? = null
+    try {
+        // withContext drops its result when the caller was cancelled meanwhile, so the result
+        // is kept here, where the cancellation can still close it.
+        withContext(dispatcher + NonCancellable) { opened = open(camera) }
+        currentCoroutineContext().ensureActive()
+    } catch (cancelled: CancellationException) {
+        (opened as? UsbPtpOpenResult.Opened)?.transport?.close()
+        throw cancelled
+    }
+    return checkNotNull(opened)
 }
 
 /**
@@ -271,6 +308,7 @@ public class AndroidUsbPtpCameraSource(
                 bulkOut = bulkOut,
                 eventIn = eventIn,
                 eventRequest = eventRequest,
+                onDiagnosticPhase = onDiagnosticPhase,
             )
         transport.setOnClosed {
             synchronized(lifecycleLock) {
@@ -340,8 +378,12 @@ public class AndroidUsbPtpCameraSource(
         bulkInAddress: Int,
         bulkOutAddress: Int,
     ) {
-        if (ptpDeviceStatus(connection, interfaceId, timeoutMillis = 500) == PTP_STATUS_OK) return
-        ptpResetAndSettle(connection, interfaceId, bulkInAddress, bulkOutAddress, USB_DIAG_TAG)
+        val status = ptpDeviceStatus(connection, interfaceId, timeoutMillis = 500)
+        onDiagnosticPhase(usbStatusDiagnosticPhase(status))
+        if (status == PTP_STATUS_OK) return
+        val settled =
+            ptpResetAndSettle(connection, interfaceId, bulkInAddress, bulkOutAddress, USB_DIAG_TAG)
+        onDiagnosticPhase(usbResetDiagnosticPhase(settled))
     }
 
 
@@ -534,6 +576,26 @@ private fun copyUsbRequestPayload(buffer: ByteBuffer): ByteArray {
 }
 
 private const val PTP_STATUS_OK: Int = 0x2001
+private const val PTP_STATUS_DEVICE_BUSY: Int = 0x2019
+
+/**
+ * The camera's PTP class status (GET_DEVICE_STATUS) as a closed diagnostic phase, never the raw
+ * code: OK, busy, any other code, or unreadable (the request failed or came back short).
+ */
+internal fun usbStatusDiagnosticPhase(status: Int): String =
+    when (status) {
+        PTP_STATUS_OK -> "usb.status.ok"
+        PTP_STATUS_DEVICE_BUSY -> "usb.status.busy"
+        0 -> "usb.status.unreadable"
+        else -> "usb.status.other"
+    }
+
+/** Whether a PTP Device Reset settled back to OK, as a closed diagnostic phase. */
+internal fun usbResetDiagnosticPhase(settled: Boolean): String =
+    if (settled) "usb.reset.settled" else "usb.reset.notSettled"
+
+/** A dead bulk-out write made the transport reset the interface and retry. */
+internal const val USB_BULK_OUT_RESET_PHASE: String = "usb.bulkOut.reset"
 
 /** Outcome of one bulk-out, including a one-shot reset-and-retry after a dead write. */
 internal data class UsbPtpDeadWriteOutcome(
@@ -574,6 +636,111 @@ internal fun recoverDeadBulkOutWrite(
     )
 }
 
+/**
+ * How one failed bulk-in read ended. Android's `bulkTransfer` returns -1 for
+ * both, so the time the call took is the only way to tell them apart.
+ */
+internal enum class UsbBulkInFailure(val diagnosticPhase: String) {
+    /** The read waited out its whole timeout: the camera sent nothing. */
+    TIMEOUT("usb.bulkIn.timeout"),
+
+    /** The read failed before its timeout: a halted pipe or a transfer error. */
+    ERROR("usb.bulkIn.error"),
+}
+
+/** Closed diagnostic phase for a bulk-in read that succeeded after the pipe was cleared. */
+internal const val USB_BULK_IN_RECOVERED_PHASE: String = "usb.bulkIn.recovered"
+
+/**
+ * A read counts as a timeout when it used (nearly) its whole wait. The slack
+ * covers the kernel's timer granularity; anything shorter failed on its own.
+ */
+internal fun classifyBulkInFailure(elapsedMillis: Long, timeoutMillis: Int): UsbBulkInFailure =
+    if (usedWholeWait(elapsedMillis, timeoutMillis)) {
+        UsbBulkInFailure.TIMEOUT
+    } else {
+        UsbBulkInFailure.ERROR
+    }
+
+/** A USB wait that took (nearly) its whole timeout timed out; a shorter one failed on its own. */
+internal fun usedWholeWait(elapsedMillis: Long, timeoutMillis: Int): Boolean =
+    elapsedMillis >= timeoutMillis - BULK_IN_TIMEOUT_SLACK_MILLIS
+
+/** Outcome of one bulk-in read, including a one-shot pipe clear and retry after an early failure. */
+internal data class UsbPtpBulkInReadOutcome(
+    val byteCount: Int,
+    /** How the first attempt failed, or null when it succeeded or never ran. */
+    val firstFailure: UsbBulkInFailure? = null,
+    /** How the retry failed, or null when there was no retry or it succeeded. */
+    val retryFailure: UsbBulkInFailure? = null,
+    val recoveryAttempted: Boolean = false,
+    val retried: Boolean = false,
+)
+
+/**
+ * The bulk-in twin of [recoverDeadBulkOutWrite] (issue #562: a Z 6III failed
+ * every USB-C attempt at the first read, about 2.2 s into a 5 s deadline).
+ *
+ * A read that fails before its timeout is an error, typically a halted pipe
+ * left by an earlier holder or an unanswered transaction. Clear the halt on
+ * bulk-in only (no Device Reset: that would abort the transaction whose
+ * response we are waiting for) and read once more. Everything stays inside the
+ * caller's [timeoutMillis]: the clear gets a share of what is left and the
+ * retry the rest, and with too little left nothing is retried. A read that used
+ * its whole timeout is a timeout; there is no time left to retry it.
+ *
+ * [verify-on-HW] Z 6III USB-C on Android: the export should show
+ * `usb.bulk-in.error` then `usb.bulk-in.recovered` and a connected session, or
+ * say which way the read failed if it still does.
+ */
+internal fun recoverDeadBulkInRead(
+    isClosed: () -> Boolean,
+    canRecover: Boolean,
+    timeoutMillis: Int,
+    nowMillis: () -> Long,
+    read: (timeoutMillis: Int) -> Int,
+    clearHalt: (budgetMillis: Int) -> Unit,
+): UsbPtpBulkInReadOutcome {
+    if (isClosed()) return UsbPtpBulkInReadOutcome(byteCount = -1)
+    val start = nowMillis()
+    val first = read(timeoutMillis)
+    if (first >= 0) return UsbPtpBulkInReadOutcome(byteCount = first)
+    val failure = classifyBulkInFailure(nowMillis() - start, timeoutMillis)
+    fun remaining(): Int = (timeoutMillis - (nowMillis() - start)).toInt()
+    if (
+        failure == UsbBulkInFailure.TIMEOUT ||
+            !canRecover ||
+            isClosed() ||
+            remaining() < BULK_IN_MIN_RETRY_MILLIS
+    ) {
+        return UsbPtpBulkInReadOutcome(byteCount = -1, firstFailure = failure)
+    }
+    clearHalt((remaining() / 3).coerceIn(1, BULK_IN_CLEAR_MAX_MILLIS))
+    val retryBudget = remaining()
+    if (isClosed() || retryBudget < BULK_IN_MIN_RETRY_MILLIS) {
+        return UsbPtpBulkInReadOutcome(byteCount = -1, firstFailure = failure, recoveryAttempted = true)
+    }
+    val retryStart = nowMillis()
+    val retried = read(retryBudget)
+    return UsbPtpBulkInReadOutcome(
+        byteCount = retried,
+        firstFailure = failure,
+        retryFailure =
+            if (retried < 0) classifyBulkInFailure(nowMillis() - retryStart, retryBudget) else null,
+        recoveryAttempted = true,
+        retried = true,
+    )
+}
+
+/** Kernel timer slack: a read this close to its timeout timed out. */
+private const val BULK_IN_TIMEOUT_SLACK_MILLIS: Int = 50
+
+/** Shortest retry worth issuing; with less left the caller's deadline wins. */
+private const val BULK_IN_MIN_RETRY_MILLIS: Int = 100
+
+/** Upper bound for the status read and the halt clear together. */
+private const val BULK_IN_CLEAR_MAX_MILLIS: Int = 500
+
 /** PTP class GET_DEVICE_STATUS; returns the status code or 0 on failure. */
 private fun ptpDeviceStatus(
     connection: UsbDeviceConnection,
@@ -593,7 +760,7 @@ private fun ptpDeviceStatus(
  * GET_DEVICE_STATUS until the body reports OK again. The reset is not
  * instant on the ZR — a command sent before it completes is silently
  * dropped, which desyncs every later transaction, so the settle poll is as
- * load-bearing as the reset itself.
+ * load-bearing as the reset itself. Returns whether the body settled to OK.
  */
 private fun ptpResetAndSettle(
     connection: UsbDeviceConnection,
@@ -601,7 +768,7 @@ private fun ptpResetAndSettle(
     bulkInAddress: Int,
     bulkOutAddress: Int,
     tag: String,
-) {
+): Boolean {
     val controlTimeoutMillis = 500
     runCatching {
         connection.controlTransfer(0x21, 0x66, 0, interfaceId, null, 0, controlTimeoutMillis)
@@ -616,10 +783,11 @@ private fun ptpResetAndSettle(
         val status = ptpDeviceStatus(connection, interfaceId, controlTimeoutMillis)
         if (status == PTP_STATUS_OK) {
             android.util.Log.i(tag, "PTP reset settled")
-            return
+            return true
         }
     }
     android.util.Log.i(tag, "PTP reset did not settle to OK")
+    return false
 }
 
 /**
@@ -670,7 +838,11 @@ internal interface UsbInterruptChannel {
  * the process. When the abort cannot be reaped the connection is gone, so the
  * pump retires rather than queue again and its owner closes the session.
  */
-internal class UsbInterruptEventPump(private val channel: UsbInterruptChannel) {
+internal class UsbInterruptEventPump(
+    private val channel: UsbInterruptChannel,
+    /** Monotonic milliseconds, to tell an idle wait from an early failure. */
+    private val nowMillis: () -> Long = { System.nanoTime() / 1_000_000 },
+) {
     /** Serializes reads against teardown so nothing can queue behind a close. */
     private val lock = Any()
     /** Non-null exactly while the framework still owns a queued transfer. */
@@ -700,8 +872,17 @@ internal class UsbInterruptEventPump(private val channel: UsbInterruptChannel) {
             if (stopped || retired) return@synchronized null
             val buffer = queuedBuffer ?: queueLocked(maxBytes) ?: return@synchronized null
             try {
+                val start = nowMillis()
                 if (!channel.awaitCompletion(timeoutMillis.toLong())) {
-                    // A null (framework error) or foreign completion leaves our
+                    // Some ROMs (HyperOS on the Snapdragon 8 Elite among the suspects) return
+                    // null from requestWait on an idle timeout instead of throwing: AOSP throws
+                    // only when errno is ETIMEDOUT. A null after the whole wait is that idle
+                    // timeout, so the request stays queued exactly as for a thrown one; ending
+                    // the read here closed every session about a second into live view.
+                    if (usedWholeWait(nowMillis() - start, timeoutMillis)) {
+                        return@synchronized ByteArray(0)
+                    }
+                    // An early null (framework error) or foreign completion leaves our
                     // transfer queued, so it has to be aborted and reaped here.
                     releaseQueuedLocked()
                     return@synchronized null
@@ -822,6 +1003,8 @@ private class AndroidUsbPtpTransport(
     private val bulkOut: UsbEndpoint,
     private val eventIn: UsbEndpoint,
     eventRequest: UsbRequest,
+    /** Closed bulk-in phases for the exported report; see [UsbBulkInFailure]. */
+    private val onDiagnosticPhase: (String) -> Unit = {},
 ) : UsbPtpTransport {
     private val closeLock = Any()
     private val commandLock = Any()
@@ -830,6 +1013,14 @@ private class AndroidUsbPtpTransport(
     private val eventPacketBytes: Int = interruptUrbSize(eventIn.maxPacketSize, INITIAL_EVENT_BYTES)
     @Volatile private var closed: Boolean = false
     private var deadWriteRecoveryDone: Boolean = false
+    /**
+     * Bulk-in pipe clears left for this claim. Two, not one: every connect attempt
+     * first drains stale input with short reads, and a halted pipe fails there
+     * before the first transaction; the first real read still gets its own clear.
+     */
+    private var bulkInRecoveriesLeft: Int = 2
+    /** Last bulk-in phase reported, so a pipe failing on every read logs one breadcrumb. */
+    private var lastBulkInPhase: String? = null
     private var onClosed: (() -> Unit)? = null
 
     init {
@@ -861,13 +1052,16 @@ private class AndroidUsbPtpTransport(
                     write = { connection.bulkTransfer(bulkOut, bytes, bytes.size, timeoutMillis) },
                     reset = {
                         android.util.Log.i(USB_DIAG_TAG, "USB bulk-out wedged; PTP reset")
-                        ptpResetAndSettle(
-                            connection,
-                            usbInterface.id,
-                            bulkIn.address,
-                            bulkOut.address,
-                            USB_DIAG_TAG,
-                        )
+                        onDiagnosticPhase(USB_BULK_OUT_RESET_PHASE)
+                        val settled =
+                            ptpResetAndSettle(
+                                connection,
+                                usbInterface.id,
+                                bulkIn.address,
+                                bulkOut.address,
+                                USB_DIAG_TAG,
+                            )
+                        onDiagnosticPhase(usbResetDiagnosticPhase(settled))
                     },
                 )
             deadWriteRecoveryDone = outcome.recoveryAttempted
@@ -878,7 +1072,78 @@ private class AndroidUsbPtpTransport(
         }
 
     override fun readBulk(maxBytes: Int, timeoutMillis: Int): ByteArray? =
-        read(endpoint = bulkIn, maxBytes = maxBytes, timeoutMillis = timeoutMillis, lock = commandLock)
+        synchronized(commandLock) {
+            if (closed || maxBytes !in 1..MAX_READ_BYTES) return@synchronized null
+            val buffer = ByteArray(maxBytes)
+            val outcome =
+                recoverDeadBulkInRead(
+                    isClosed = { closed },
+                    canRecover = bulkInRecoveriesLeft > 0,
+                    timeoutMillis = timeoutMillis,
+                    nowMillis = { android.os.SystemClock.elapsedRealtime() },
+                    read = { budget -> connection.bulkTransfer(bulkIn, buffer, buffer.size, budget) },
+                    clearHalt = { budget -> clearBulkInHalt(budget) },
+                )
+            if (outcome.recoveryAttempted) bulkInRecoveriesLeft -= 1
+            reportBulkIn(outcome, timeoutMillis)
+            // Swift reads null as a failed link and empty as a timeout. Both failures keep
+            // returning null: a timeout here must not turn into the Wi-Fi timeout copy.
+            when {
+                outcome.byteCount > 0 -> buffer.copyOf(outcome.byteCount)
+                outcome.byteCount == 0 -> ByteArray(0)
+                else -> null
+            }
+        }
+
+    /**
+     * Logs how a failed read ended and records one breadcrumb per change, so an
+     * export says whether the camera never answered or the pipe failed early.
+     */
+    private fun reportBulkIn(outcome: UsbPtpBulkInReadOutcome, timeoutMillis: Int) {
+        val first = outcome.firstFailure ?: return
+        android.util.Log.i(
+            USB_DIAG_TAG,
+            "USB bulk-in read failed: ${first.name.lowercase()} (timeout ${timeoutMillis} ms)" +
+                when {
+                    !outcome.retried -> ""
+                    outcome.byteCount >= 0 -> "; recovered after clearing the pipe"
+                    else -> "; retry ${outcome.retryFailure?.name?.lowercase() ?: "failed"}"
+                },
+        )
+        // A short read timing out is the normal answer of an empty pipe (the stale-input
+        // drain before each attempt), not a camera that stopped answering.
+        if (first == UsbBulkInFailure.TIMEOUT && timeoutMillis < BULK_IN_TIMEOUT_REPORT_FLOOR_MILLIS) return
+        val phase =
+            if (outcome.retried && outcome.byteCount >= 0) USB_BULK_IN_RECOVERED_PHASE else first.diagnosticPhase
+        if (outcome.retried && outcome.byteCount >= 0) recordBulkInPhase(first.diagnosticPhase)
+        recordBulkInPhase(phase)
+    }
+
+    private fun recordBulkInPhase(phase: String) {
+        if (lastBulkInPhase == phase) return
+        lastBulkInPhase = phase
+        onDiagnosticPhase(phase)
+    }
+
+    /**
+     * PTP USB recovery for a halted bulk-in: read the class status (logged, it
+     * names what the camera thinks happened), then CLEAR_FEATURE(ENDPOINT_HALT)
+     * on bulk-in only. Bounded by [budgetMillis] in total.
+     */
+    private fun clearBulkInHalt(budgetMillis: Int) {
+        val each = (budgetMillis / 2).coerceAtLeast(1)
+        val status = ptpDeviceStatus(connection, usbInterface.id, each)
+        onDiagnosticPhase(usbStatusDiagnosticPhase(status))
+        val cleared =
+            runCatching {
+                connection.controlTransfer(0x02, 0x01, 0, bulkIn.address, null, 0, each)
+            }.getOrDefault(-1)
+        android.util.Log.i(
+            USB_DIAG_TAG,
+            "USB bulk-in failed early; device status 0x${Integer.toHexString(status)}, " +
+                "halt clear ${if (cleared >= 0) "sent" else "failed"}",
+        )
+    }
 
     override fun readEvent(maxBytes: Int, timeoutMillis: Int): ByteArray? {
         if (closed || maxBytes !in 1..MAX_READ_BYTES) return null
@@ -912,26 +1177,11 @@ private class AndroidUsbPtpTransport(
         callback?.invoke()
     }
 
-    private fun read(
-        endpoint: UsbEndpoint,
-        maxBytes: Int,
-        timeoutMillis: Int,
-        lock: Any,
-    ): ByteArray? =
-        synchronized(lock) {
-            if (closed || maxBytes !in 1..MAX_READ_BYTES) return@synchronized null
-            val buffer = ByteArray(maxBytes)
-            val count = connection.bulkTransfer(endpoint, buffer, buffer.size, timeoutMillis)
-            when {
-                count > 0 -> buffer.copyOf(count)
-                count == 0 -> ByteArray(0)
-                else -> null
-            }
-        }
-
     private companion object {
         const val MAX_READ_BYTES: Int = 1024 * 1024
         const val INITIAL_EVENT_BYTES: Int = 512
         const val USB_DIAG_TAG: String = "UsbPtpDiag"
+        /** Reads shorter than this time out on a healthy, empty pipe; not worth a breadcrumb. */
+        const val BULK_IN_TIMEOUT_REPORT_FLOOR_MILLIS: Int = 1_000
     }
 }

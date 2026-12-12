@@ -42,6 +42,7 @@ public struct FocusRackClock: Sendable {
 public struct FocusRackIntentTicket: Sendable {
     fileprivate let controllerID: UUID
     fileprivate let generation: UInt64
+    fileprivate let interfaceRevision: UInt64
 }
 
 private enum FocusRackControlAction {
@@ -64,13 +65,51 @@ private final class FocusRackControlGate: @unchecked Sendable {
     private var runID: Int64?
     private var action = FocusRackControlAction.stop
     private var cancellationRequested = false
+    private var interfaceRevision: UInt64 = 0
+    private var interfaceLocked = false
+    private var driveStarted = false
 
     func makeIntentTicket() -> FocusRackIntentTicket {
-        lock.withLock { .init(controllerID: identity, generation: generation) }
+        lock.withLock {
+            .init(
+                controllerID: identity, generation: generation, interfaceRevision: interfaceRevision
+            )
+        }
     }
 
-    func admits(_ ticket: FocusRackIntentTicket) -> Bool {
-        lock.withLock { ticket.controllerID == identity && ticket.generation == generation }
+    func admits(_ ticket: FocusRackIntentTicket, _ intent: FocusRackIntent) -> Bool {
+        lock.withLock {
+            guard ticket.controllerID == identity, ticket.generation == generation else {
+                return false
+            }
+            switch intent {
+            case .pause, .stop, .externalFocusAction, .discardMarks: return true
+            default: return !interfaceLocked && ticket.interfaceRevision == interfaceRevision
+            }
+        }
+    }
+
+    // Revoking setup and queued starts must leave a moving lens and its safety reads alone.
+    func setLocked(_ locked: Bool) -> Int64? {
+        lock.withLock {
+            guard locked != interfaceLocked else { return nil }
+            interfaceLocked = locked
+            interfaceRevision &+= 1
+            guard locked, !driveStarted else { return nil }
+            generation &+= 1
+            cancellationRequested = true
+            return runID
+        }
+    }
+
+    func beginDrive(_ id: Int64) -> Bool {
+        lock.withLock {
+            guard id == runID, !cancellationRequested, driveStarted || !interfaceLocked else {
+                return false
+            }
+            driveStarted = true
+            return true
+        }
     }
 
     func snapshot() -> (
@@ -91,8 +130,9 @@ private final class FocusRackControlGate: @unchecked Sendable {
 
     func register(_ runID: Int64, generation expected: UInt64) -> Bool {
         lock.withLock {
-            guard generation == expected else { return false }
+            guard generation == expected, !interfaceLocked else { return false }
             self.runID = runID
+            driveStarted = false
             cancellationRequested = false
             return true
         }
@@ -103,7 +143,12 @@ private final class FocusRackControlGate: @unchecked Sendable {
     }
 
     func retire(_ runID: Int64) {
-        lock.withLock { if self.runID == runID { self.runID = nil } }
+        lock.withLock {
+            if self.runID == runID {
+                self.runID = nil
+                driveStarted = false
+            }
+        }
     }
 }
 
@@ -166,12 +211,23 @@ public actor FocusRackController {
         ticket: FocusRackIntentTicket? = nil
     ) async throws {
         var admission = ticket ?? gate.makeIntentTicket()
-        guard gate.admits(admission) else { throw FocusRackError.referenceUnavailable }
+        guard gate.admits(admission, intent) else { throw FocusRackError.referenceUnavailable }
         if case .stop = intent {
             requestStop()
             admission = gate.makeIntentTicket()
         }
-        try await apply(intent, observation: observation, generation: admission.generation)
+        try await apply(intent, observation: observation, ticket: admission)
+    }
+
+    /// Revoke queued starts and countdowns. A move already under way keeps Pause and Stop.
+    public nonisolated func lockInterface() {
+        if let runID = gate.setLocked(true) { stopNative(runID) }
+        Task { await self.drainControlAndPublish() }
+    }
+
+    /// Unlocking never restarts a cancelled or paused move.
+    public nonisolated func unlockInterface() {
+        _ = gate.setLocked(false)
     }
 
     /// Publishes native Stop immediately, before an actor, sleep, or command queue can wait.
@@ -264,11 +320,11 @@ public actor FocusRackController {
 
     private func apply(
         _ intent: FocusRackIntent, observation value: FocusRackObservation?,
-        generation: UInt64
+        ticket: FocusRackIntentTicket
     ) throws {
         guard !closed else { throw FocusRackError.referenceUnavailable }
         synchronizeControl()
-        guard generation == gate.snapshot().generation else {
+        guard gate.admits(ticket, intent) else {
             throw FocusRackError.referenceUnavailable
         }
         if let value { accept(value) }
@@ -278,7 +334,7 @@ public actor FocusRackController {
             publish()
             ensurePump()
         }
-        guard generation == gate.snapshot().generation else {
+        guard gate.admits(ticket, intent) else {
             throw FocusRackError.referenceUnavailable
         }
         switch intent {
@@ -375,7 +431,7 @@ public actor FocusRackController {
             nextSafetyAt = 0
             needsReadinessFrameBarrier = true
         }
-        if previous?.recording == true, !value.recording {
+        if previous?.recording == true, value.recording != true {
             let stopped = gate.stop()
             if let run = stopped.runID { stopNative(run) }
             synchronizeControl()
@@ -473,10 +529,15 @@ public actor FocusRackController {
             }
             let before = engine.snapshot(at: clock.now())
             if before.busy, nativeRun != before.runID {
-                let generation = gate.snapshot().generation
-                guard gate.register(before.runID, generation: generation),
-                    driver.prepareRun(before.runID)
-                else {
+                guard gate.register(before.runID, generation: handledGeneration) else {
+                    // A queued stop or lock revoked the start before the lens could move.
+                    synchronizeControl()
+                    engine.requestStop(at: clock.now())
+                    publish()
+                    continue
+                }
+                guard driver.prepareRun(before.runID) else {
+                    gate.retire(before.runID)
                     engine.interrupt(
                         reason: "Camera control is unavailable. Reset marks.", at: clock.now())
                     publish()
@@ -508,11 +569,16 @@ public actor FocusRackController {
             if action.kind == "drive", let pulses = action.signedPulses,
                 let command = action.commandID
             {
-                let outcome = await driver.driveChunk(action.runID, pulses < 0, UInt32(abs(pulses)))
+                let outcome: NikonFocusRackDriveOutcome
+                if gate.beginDrive(action.runID) {
+                    outcome = await driver.driveChunk(action.runID, pulses < 0, UInt32(abs(pulses)))
+                } else {
+                    outcome = .cancelledBeforeActivation
+                }
                 synchronizeControl()
                 engine.complete(
                     runID: action.runID, commandID: command,
-                    outcome: Int(outcome.wireValue), at: clock.now())
+                    outcome: outcome, at: clock.now())
                 refreshEngineContext()
                 publish()
                 continue

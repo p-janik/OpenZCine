@@ -38,12 +38,8 @@ public struct FocusAFSettingsValues: Equatable, Codable, Sendable {
         }
     }
 
-    /// The established movie setup for each focus surface; AF speed stays on the camera.
-    public static func target(_ mode: FocusControlMode) -> Self {
-        .init(
-            mode: mode == .nativeAF ? "AF-F" : "AF-S",
-            area: "Auto", subject: "Off")
-    }
+    /// Keep subject tracking from retargeting the lens between relative movements.
+    public static let timedRack = Self(mode: "AF-S", area: "Auto", subject: "Off")
 }
 
 /// Same-session safety facts required before any temporary AF setting write.
@@ -118,8 +114,8 @@ public struct FocusAFSettingsLease: Sendable {
     public var needsService: Bool { target != nil || restoring || pending != nil }
 
     /// Captures restorable originals before setup. Explicit selection may re-own manual changes.
-    public mutating func requestMode(
-        _ mode: FocusControlMode, sessionID: String, values: FocusAFSettingsValues
+    public mutating func requestTimedRack(
+        sessionID: String, values: FocusAFSettingsValues
     ) throws {
         guard pending == nil else { throw FocusRackError.movementPending }
         guard
@@ -132,13 +128,13 @@ public struct FocusAFSettingsLease: Sendable {
         self.sessionID = sessionID
         observe(values)
         for property in FocusAFProperty.allCases {
-            if originals[property] == nil || released.contains(property) {
+            if applied[property] == nil {
                 originals[property] = values[property]
             }
             observed[property] = values[property]
         }
         released.removeAll()
-        target = .target(mode)
+        target = .timedRack
         restoring = false
         failure = nil
     }

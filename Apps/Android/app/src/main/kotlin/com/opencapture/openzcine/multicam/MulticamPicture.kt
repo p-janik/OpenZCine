@@ -3,46 +3,17 @@ package com.opencapture.openzcine.multicam
 import android.graphics.Bitmap
 import android.os.Build
 import androidx.annotation.RequiresApi
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.role
-import androidx.compose.ui.semantics.selected
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.stateDescription
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.dp
-import com.opencapture.monitorui.MonitorImagePreview
-import com.opencapture.monitorui.MonitorInspector
-import com.opencapture.monitorui.MonitorPalette
-import com.opencapture.monitorui.MonitorTypography
-import com.opencapture.monitorui.monitorChromeClickable
-import com.opencapture.opencine.appkit.MultiviewStageViewport
 import com.opencapture.openzcine.ExposureAssistCameraInput
 import com.opencapture.openzcine.FeedEffects
 import com.opencapture.openzcine.FeedEffectsConfiguration
 import com.opencapture.openzcine.FeedEffectsRenderPlans
 import com.opencapture.openzcine.FeedEffectsRenderer
-import com.opencapture.openzcine.FeedLut
+import com.opencapture.openzcine.FeedFalseColorScale
 import com.opencapture.openzcine.FeedLutSelection
 import com.opencapture.openzcine.bridge.SwiftCore
 import com.opencapture.openzcine.lut.AndroidLutLibrary
@@ -61,7 +32,20 @@ import kotlinx.coroutines.withContext
 interface MulticamLookRenderer : AutoCloseable {
     /** The graded picture, or `null` when this look cannot render now. */
     fun render(frame: Bitmap, selection: FeedLutSelection): Bitmap?
+
+    /**
+     * The picture with its LUT ([selection], null for none) and the stage's [falseColor], as Live
+     * View bakes them together; `null` when this renderer cannot paint false color.
+     */
+    fun render(frame: Bitmap, selection: FeedLutSelection?, falseColor: MulticamFalseColor?): Bitmap? =
+        if (falseColor == null && selection != null) render(frame, selection) else null
 }
+
+/**
+ * The stage's false color on one member: Live View's [scale], read with the curve of the member's
+ * recording tone ([camera], the input Live View's mapping takes). iOS twin: `FalseColorSettings`.
+ */
+data class MulticamFalseColor(val scale: FeedFalseColorScale, val camera: ExposureAssistCameraInput)
 
 /**
  * The production adapter: the same immutable plan and AGSL chain the single-camera feed and the
@@ -71,11 +55,13 @@ interface MulticamLookRenderer : AutoCloseable {
 @RequiresApi(33)
 internal class NativeMulticamLookRenderer(private val library: AndroidLutLibrary?) : MulticamLookRenderer {
     private val plans = FeedEffectsRenderPlans()
-    private var key: Pair<FeedLutSelection, Long>? = null
+    private var key: Triple<FeedLutSelection?, MulticamFalseColor?, Long>? = null
     private var renderer: FeedEffectsRenderer? = null
 
-    override fun render(frame: Bitmap, selection: FeedLutSelection): Bitmap? {
-        val next = selection to (library?.renderGeneration?.value ?: 0L)
+    override fun render(frame: Bitmap, selection: FeedLutSelection): Bitmap? = render(frame, selection, null)
+
+    override fun render(frame: Bitmap, selection: FeedLutSelection?, falseColor: MulticamFalseColor?): Bitmap? {
+        val next = Triple(selection, falseColor, library?.renderGeneration?.value ?: 0L)
         if (key != next) {
             renderer?.close()
             renderer = null
@@ -84,8 +70,10 @@ internal class NativeMulticamLookRenderer(private val library: AndroidLutLibrary
                 // This worker is the member's own thread, never Main.
                 runBlocking { library?.prepare(selection.value) }
             }
-            val plan = plans.create(FeedEffects(lut = selection), FeedEffectsConfiguration(), ExposureAssistCameraInput(), library)
-                ?.takeIf { it.baseCube != null } ?: return null
+            val effects = FeedEffects(lut = selection, falseColor = falseColor?.scale)
+            val camera = falseColor?.camera ?: ExposureAssistCameraInput()
+            val plan = plans.create(effects, FeedEffectsConfiguration(), camera, library)
+                ?.takeIf { it.baseCube != null || it.falseColorReady } ?: return null
             renderer = FeedEffectsRenderer.create(plan)
         }
         return renderer?.bakePreview(frame, frame.width)
@@ -117,6 +105,9 @@ class MulticamPicture internal constructor(
         private set
     var selection by mutableStateOf(initialSelection)
         private set
+    /** The stage's false color on this member, null while off. */
+    var falseColor by mutableStateOf<MulticamFalseColor?>(null)
+        private set
     /** A real native renderer is attached: the LUT tool can act on this member. */
     var renderCapable by mutableStateOf(false)
         private set
@@ -146,7 +137,17 @@ class MulticamPicture internal constructor(
         if (retired) return
         raw = frame
         sourceGeneration += 1
-        if (lutEnabled && renderCapable) schedule() else publish(frame.asImageBitmap())
+        if (baked && renderCapable) schedule() else publish(frame.asImageBitmap())
+    }
+
+    /** The frame is baked: its LUT or the stage's false color is on. */
+    private val baked: Boolean get() = lutEnabled || falseColor != null
+
+    /** The stage's false color for this member (null: off); only a member with a renderer paints it. */
+    fun showFalseColor(next: MulticamFalseColor?) {
+        if (retired || next == falseColor || (next != null && !renderCapable)) return
+        falseColor = next
+        lookChanged()
     }
 
     fun showLut(enabled: Boolean) {
@@ -166,23 +167,28 @@ class MulticamPicture internal constructor(
     private fun lookChanged() {
         lookRevision += 1
         // The latest accepted picture re-renders now; no fresh camera frame is needed.
-        if (lutEnabled) schedule() else raw?.let { publish(it.asImageBitmap()) }
+        if (baked) schedule() else raw?.let { publish(it.asImageBitmap()) }
     }
 
     private fun schedule() {
         if (bake?.isActive == true) return // the running bake loops to the newest frame and look
         val scope = scope ?: return
         bake = scope.launch {
-            while (!retired && lutEnabled) {
+            while (!retired && baked) {
                 val frame = raw ?: return@launch
                 val source = sourceGeneration
                 val look = lookRevision
-                val chosen = selection
+                val chosen = selection.takeIf { lutEnabled }
+                val paint = falseColor
                 val renderer = renderer ?: return@launch
-                val output = withContext(worker) { runCatching { renderer.render(frame, chosen) }.getOrNull() }
+                val output = withContext(worker) {
+                    runCatching {
+                        if (paint == null && chosen != null) renderer.render(frame, chosen) else renderer.render(frame, chosen, paint)
+                    }.getOrNull()
+                }
                 if (retired) return@launch
                 if (source == sourceGeneration && look == lookRevision) {
-                    if (lutEnabled) publish((output ?: frame).asImageBitmap())
+                    if (baked) publish((output ?: frame).asImageBitmap())
                     return@launch
                 }
             }
@@ -194,6 +200,13 @@ class MulticamPicture internal constructor(
         sourceGeneration += 1
         bake?.cancel()
         bake = null
+    }
+
+    /** Another camera takes the tile: the last frame is dropped, so no look re-bakes it. */
+    internal fun clear() {
+        invalidate()
+        raw = null
+        publish(null)
     }
 
     /** The member left or was replaced: late work is discarded and only its own pixels clear. */
@@ -213,76 +226,6 @@ class MulticamPicture internal constructor(
             executor.value.shutdown()
         } else {
             renderer?.close()
-        }
-    }
-}
-
-/** A look the options list offers: a built-in procedural look or a stored cube. */
-internal data class MulticamLookChoice(val selection: FeedLutSelection, val title: String)
-
-internal fun multicamLookChoices(library: AndroidLutLibrary?): List<MulticamLookChoice> =
-    FeedLut.entries.map { MulticamLookChoice(FeedLutSelection.BuiltIn(it), it.label) } +
-        library?.entries?.value.orEmpty().map { MulticamLookChoice(FeedLutSelection.Stored(it.selection), it.displayName) }
-
-/** Per-member look options: member tabs, that member's picture, its on/off and its look. */
-@Composable
-internal fun MulticamLookSettings(
-    coordinator: MulticamCoordinator,
-    slot: Int,
-    viewport: MultiviewStageViewport,
-    close: () -> Unit,
-    select: (Int) -> Unit,
-) {
-    val member = coordinator.memberAt(slot)
-    val picture = member?.picture
-    coordinator.lutLibrary?.entries?.collectAsState()
-    MonitorInspector(
-        title = "LUT",
-        viewportWidth = viewport.width,
-        viewportHeight = viewport.height,
-        onDismiss = close,
-        modifier = Modifier.testTag("multiview.lut.panel"),
-        trailing = true,
-        hasNavigation = false,
-        safeLeading = viewport.safeArea.leading,
-        safeTrailing = viewport.safeArea.trailing,
-        safeTop = viewport.safeArea.top,
-        safeBottom = viewport.safeArea.bottom,
-        close = { MulticamPanelClose("Close LUT", close) },
-        compactHeader = true,
-    ) {
-        Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            MulticamMemberTabs(
-                slots = coordinator.pictureLUTSlots.sorted(), selected = slot,
-                title = { coordinator.memberAt(it)?.letter.orEmpty() },
-                identifier = { "multiview.lut.camera.$it" }, select = select,
-            )
-            Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                MonitorImagePreview(member?.frame, "${member?.displayName.orEmpty()} picture",
-                    Modifier.testTag("multiview.lut.preview"))
-                if (member != null && picture != null) {
-                    val on = picture.lutEnabled
-                    Row(Modifier.fillMaxWidth().heightIn(min = 44.dp).testTag("multiview.lut.enabled")
-                        .monitorChromeClickable { coordinator.setLUTEnabled(member.id, !on) }
-                        .semantics { role = Role.Switch; stateDescription = if (on) "On" else "Off"; contentDescription = "LUT" }
-                        .padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text("LUT", Modifier.weight(1f), style = MonitorTypography.text(13f, FontWeight.SemiBold), color = MonitorPalette.text)
-                        Text(if (on) "On" else "Off", style = MonitorTypography.text(13f, FontWeight.Medium), color = MonitorPalette.muted)
-                    }
-                    multicamLookChoices(coordinator.lutLibrary).forEachIndexed { index, choice ->
-                        val chosen = choice.selection == picture.selection
-                        Row(Modifier.fillMaxWidth().heightIn(min = 44.dp).testTag("multiview.lut.choice.$index")
-                            .monitorChromeClickable { coordinator.setLUTSelection(member.id, choice.selection) }
-                            .semantics { role = Role.RadioButton; selected = chosen; contentDescription = choice.title }
-                            .padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Text(choice.title, Modifier.weight(1f), style = MonitorTypography.text(13f, FontWeight.Medium),
-                                color = if (chosen) MonitorPalette.text else MonitorPalette.muted)
-                            if (chosen) Text("Selected", style = MonitorTypography.text(11f, FontWeight.Medium), color = MonitorPalette.muted)
-                        }
-                    }
-                }
-            }
         }
     }
 }

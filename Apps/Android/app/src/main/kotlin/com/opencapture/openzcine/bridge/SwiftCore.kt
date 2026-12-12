@@ -3,6 +3,7 @@ package com.opencapture.openzcine.bridge
 import android.system.Os
 import com.opencapture.opencine.gyro.GyroNative
 import com.opencapture.opencine.nikon.NikonNative
+import com.opencapture.opencine.streaming.StreamingNative
 import java.util.TimeZone
 
 /**
@@ -33,6 +34,8 @@ object SwiftCore {
         // touches this first thing in onCreate, before any camera session exists.
         if (!NikonNative.load("OpenZCineAndroid")) return@lazy false
         if (!GyroNative.load("OpenZCineAndroid")) return@lazy false
+        // The live streaming engine (OpenCine's StreamingNative) is in the same library too.
+        if (!StreamingNative.load("OpenZCineAndroid")) return@lazy false
         // Swift Foundation on Android resolves `TimeZone.current` from the libc zone
         // ABBREVIATION ("KST", "CEST"), which ICU rarely recognises, and falls back to
         // GMT, so every Calendar.current wall clock in the core was UTC. The camera
@@ -115,12 +118,15 @@ object SwiftCore {
      * Resolves the active camera signal mapping in Swift: `[curveOrdinal,
      * blackNative, middleGrayNative, clipNative]`. Kotlin forwards raw
      * camera metadata only; it never selects a curve or derives a clip code.
+     * [movieTone] is the active codec's reported tone label (`SDR`, `HLG`,
+     * `N-Log`, `Log3G10`), which selects the movie curve in Swift.
      * A non-null [stillsToneMode] marks the photo selector active — Swift
      * then anchors on the display-referred stills preview (sRGB/HLG) instead
      * of the movie codec's log curve.
      */
     external fun exposureAssistMapping(
         codec: String?,
+        movieTone: String?,
         iso: Long,
         baseIso: String?,
         stillsToneMode: String?,
@@ -133,11 +139,13 @@ object SwiftCore {
      */
     external fun zebraEditorValue(
         codec: String?,
+        movieTone: String?,
         iso: Long,
         baseIso: String?,
         stillsToneMode: String?,
         unitOrdinal: Int,
         monitorPercent: Float,
+        highlight: Boolean,
     ): Float
 
     /**
@@ -146,11 +154,13 @@ object SwiftCore {
      */
     external fun zebraMonitorPercent(
         codec: String?,
+        movieTone: String?,
         iso: Long,
         baseIso: String?,
         stillsToneMode: String?,
         unitOrdinal: Int,
         editorValue: Float,
+        highlight: Boolean,
     ): Float
 
     /**
@@ -161,10 +171,11 @@ object SwiftCore {
      */
     external fun feedEffectsConfiguration(
         codec: String?,
+        movieTone: String?,
         iso: Long,
         baseIso: String?,
         stillsToneMode: String?,
-        peakingSensitivity: Int,
+        peakingSensitivityPercent: Int,
         peakingColor: Int,
         highlightEnabled: Boolean,
         highlightIre: Float,

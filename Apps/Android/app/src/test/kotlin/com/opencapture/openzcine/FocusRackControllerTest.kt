@@ -1,11 +1,11 @@
 package com.opencapture.openzcine
 
+import com.opencapture.opencine.appkit.MonitorControlModel
+import com.opencapture.opencine.core.SettingKey
 import com.opencapture.opencine.nikon.LiveFocusBox
 import com.opencapture.opencine.nikon.CameraPropertySnapshot
 import com.opencapture.opencine.nikon.LiveFocusInfo
 import com.opencapture.opencine.nikon.LiveFocusResult
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -15,22 +15,11 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runTest
 import org.json.JSONArray
-import java.util.concurrent.atomic.AtomicReference
-import java.util.concurrent.atomic.AtomicLong
 import org.json.JSONObject
 import kotlin.test.*
 
 /** Boundary tests: Kotlin renders shared policy and never receives or executes native movement. */
 class FocusRackControllerTest {
-    @Test fun `explicit Timed to Native selection releases only the app point lock`() {
-        assertFalse(focusPointLockedAfterModeSelection(true, "timedRack", "nativeAF", false))
-        assertFalse(focusPointLockedAfterModeSelection(false, "timedRack", "nativeAF", false))
-        assertTrue(focusPointLockedAfterModeSelection(true, "timedRack", "nativeAF", true))
-        assertTrue(focusPointLockedAfterModeSelection(true, "nativeAF", "nativeAF", false))
-        assertTrue(focusPointLockedAfterModeSelection(true, "nativeAF", "timedRack", false))
-        assertTrue(focusPointLockedAfterModeSelection(true, "timedRack", "timedRack", false))
-    }
-
     @Test
     fun `focus wire preserves independent raw fields and excludes synthetic metadata`() {
         val point = LiveFocusBox(50, 50, 10, 10)
@@ -80,21 +69,14 @@ class FocusRackControllerTest {
         var preparingLens: Boolean? = null
         var unavailable = false
         var mutateReply: (JSONObject) -> Unit = {}
-        var focusMode = "timedRack"
-        var focusModeSwitchPending = false
         var canChangeFocusMode = true
-        var canNativeAutofocus = false
         var afSettingsChange: JSONObject? = null
         var afSettingsPending = false
         var afSettingsRestoring = false
         var afSettingsFailure: String? = null
         var afAdmission = true
-        var nativeAF = JSONObject()
         var timingWarning: String? = null
         var timingWarningIsEstimate: Boolean? = null
-        var nativeAFChange: JSONObject? = null
-        var nativeAdmission = true
-        var nativeCheckpointJSON: String? = null
         var expectedConnectionOwner = 42L
         override fun create(connectionOwner: Long, templates: String): String {
             assertEquals(expectedConnectionOwner, connectionOwner)
@@ -105,10 +87,6 @@ class FocusRackControllerTest {
         override fun step(owner: String, request: String): String {
             requests += JSONObject(request)
             if (unavailable) return "invalid JSON"
-            if (JSONObject(request).optString("kind") == "nativeAFRestoreCheckpoint")
-                focusMode = JSONObject(request).getString("focusMode")
-            if (JSONObject(request).optString("kind") == "nativeAFAdmission")
-                return JSONObject().put("allowed", nativeAdmission).toString()
             if (JSONObject(request).optString("kind") == "afSettingsAdmission")
                 return JSONObject().put("allowed", afAdmission).toString()
             if (JSONObject(request).optString("kind") == "manualAFSetting") afAdmission = false
@@ -132,11 +110,8 @@ class FocusRackControllerTest {
             preparingLens?.let { state.put("preparingLens", it) }
             val reply = JSONObject().put("state", state).put("templates", JSONArray(templates))
                 .put("templatesJSON", templates)
-                .put("calibrationJSON", calibrationJSON).put("focusMode", focusMode)
-                .put("focusModeSwitchPending", focusModeSwitchPending)
+                .put("calibrationJSON", calibrationJSON)
                 .put("canChangeFocusMode", canChangeFocusMode)
-                .put("canNativeAutofocus", canNativeAutofocus).put("nativeAF", nativeAF)
-                .put("nativeAFChange", nativeAFChange).put("nativeAFCheckpointJSON", nativeCheckpointJSON)
                 .put("afSettingsChange", afSettingsChange).put("afSettingsPending", afSettingsPending)
                 .put("afSettingsRestoring", afSettingsRestoring)
                 .put("afSettingsFailure", afSettingsFailure)
@@ -190,164 +165,89 @@ class FocusRackControllerTest {
         } finally { rack.close() }
     }
 
-    @Test fun `focus modes project Swift admission and forward camera readbacks without control writes`() = runTest {
-        val wire = Wire().apply { busy = false }
-        val rack = FocusRackController(42, TestSharedPreferences(),
-            CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler)), wire)
-        rack.activate()
-        rack.observe(JSONObject().put("movieFocusMode", "AF-F").put("photography", false))
-        assertEquals("timedRack", rack.state.value.focusMode)
-        assertTrue(rack.state.value.canAutofocus)
-        rack.selectFocusMode("nativeAF")
-        val request = wire.requests.last()
-        assertEquals("selectFocusMode", request.getString("kind"))
-        assertEquals("nativeAF", request.getString("focusMode"))
-        assertEquals("AF-F", request.getString("movieFocusMode"))
-        assertFalse(request.getBoolean("photography"))
-        assertFalse(rack.state.value.canAutofocus)
-        assertFalse(rack.state.value.canNativeAutofocus)
-        assertFalse(rack.state.value.canChangeFocusMode)
-        assertFalse(rack.closePanel())
-        assertFalse(wire.requests.any { it.getString("kind") == "closePanel" })
-        rack.observe(JSONObject())
-        assertFalse(rack.state.value.canAutofocus, "An old reply cannot release the local reservation")
-        wire.focusMode = "nativeAF"
-        wire.focusModeSwitchPending = true
-        wire.canNativeAutofocus = true
-        wire.canChangeFocusMode = false
-        rack.observe(JSONObject())
-        assertFalse(rack.state.value.canNativeAutofocus)
-        wire.focusModeSwitchPending = false
-        rack.observe(JSONObject())
-        assertEquals("nativeAF", rack.state.value.focusMode)
-        assertTrue(rack.state.value.canNativeAutofocus)
-        assertFalse(rack.state.value.canChangeFocusMode)
-        assertFalse(wire.requests.any { it.getString("kind") in setOf("run", "nudge", "goTo", "calibrate") })
-        wire.unavailable = true
-        rack.observe(JSONObject())
-        assertFalse(rack.state.value.canAutofocus)
-        assertFalse(rack.state.value.canNativeAutofocus)
-        assertFalse(rack.state.value.canChangeFocusMode)
-        assertEquals("stop", wire.requests.last().getString("kind"))
-        wire.unavailable = false
-        rack.observe(JSONObject())
-        assertTrue(rack.closePanel())
-        rack.close()
+    @Test fun `lock is distinct from interruption and never resumes movement on unlock`() = runTest {
+        val wire = Wire()
+        val rack = FocusRackController(42, TestSharedPreferences(), backgroundScope, wire)
+        try {
+            rack.openPanel()
+            rack.observe(JSONObject().put("foregroundOwner", true).put("recording", JSONObject.NULL))
+            rack.interfaceLocked(true)
+            assertEquals("lockInterface", wire.requests.last().getString("kind"))
+            assertTrue(wire.requests.last().getJSONObject("observation").getBoolean("foregroundOwner"))
+            assertNull(rack.state.value.recording)
+            rack.pause()
+            assertEquals("pause", wire.requests.last().getString("kind"))
+            rack.resume()
+            rack.run("aToB")
+            rack.goTo("A")
+            rack.nudge(true, 1)
+            rack.timing(FocusRackTimingEdit(delay = "1.5"))
+            rack.reset()
+            assertFalse(wire.requests.any { it.getString("kind") in setOf(
+                "resume", "run", "goTo", "nudge", "updateTiming", "reset") })
+            rack.stop()
+            assertEquals("stop", wire.requests.last().getString("kind"))
+            rack.interfaceLocked(false)
+            assertEquals("unlockInterface", wire.requests.last().getString("kind"))
+        } finally { rack.close() }
     }
 
+    @Test fun `one set of control hooks follows owner replacement without replaying camera intents`() = runTest {
+        val control = MonitorControlModel(backgroundScope)
+        val hooks = FocusRackHooks().apply { bind(control) }
+        val original = Wire()
+        val replacement = Wire().apply { expectedConnectionOwner = 43 }
+        val first = FocusRackController(42, TestSharedPreferences(), backgroundScope, original)
+        val next = FocusRackController(43, TestSharedPreferences(), backgroundScope, replacement)
+        hooks.current = first
+        first.openPanel()
+        control.onSettingQueued(SettingKey.FOCUS_MODE)
+        assertTrue(original.requests.any { it.optString("afProperty") == "mode" })
+        assertEquals("externalFocus", original.requests.last().getString("kind"))
+        first.close()
+        hooks.current = next
+        try {
+            control.onRecordingStopRequested()
+            assertTrue(original.closed)
+            assertTrue(replacement.requests.isEmpty())
+            next.openPanel()
+            control.onRecordingStopRequested()
+            assertEquals("stop", replacement.requests.last().getString("kind"))
+            assertFalse(original.requests.any { it.getString("kind") == "stop" })
+        } finally { next.close() }
+    }
 
-    @Test fun `native targets delay and cancellation remain Swift intents and target writer has one acknowledgment`() = runTest {
+    @Test fun `other focus stays blocked during handoff even if no AF settings need restoration`() = runTest {
+        val wire = Wire().apply { busy = false }
+        val rack = FocusRackController(42, TestSharedPreferences(), backgroundScope, wire)
+        try {
+            rack.observe(JSONObject().put("recording", true))
+            rack.openPanel()
+            wire.mutateReply = { it.put("modeSwitchPending", true) }
+            rack.closePanel()
+            assertEquals(true, rack.state.value.recording)
+            assertTrue(rack.state.value.blocksOtherFocus)
+            wire.mutateReply = {}
+            rack.observe(JSONObject().put("recording", false))
+            assertEquals(false, rack.state.value.recording)
+            assertFalse(rack.state.value.blocksOtherFocus)
+        } finally { rack.close() }
+    }
+
+    @Test fun `unconfirmed stop prevents other focus paths until the owner changes`() = runTest {
         val wire = Wire().apply {
             busy = false
-            focusMode = "nativeAF"
-            nativeAF = JSONObject().put("a", JSONObject().put("x", 0.2).put("y", 0.5))
-                .put("b", JSONObject().put("x", 0.8).put("y", 0.5)).put("canSet", true)
-                .put("canRun", true).put("canGoToA", true).put("canGoToB", true)
-                .put("startDelay", 2).put("message", "Target A selected")
+            mutateReply = { it.getJSONObject("state").put("reconnectRequired", true) }
         }
-        val rack = FocusRackController(42, TestSharedPreferences(),
-            CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler)), wire)
-        var targetCalls = 0
-        rack.configureNativeAF { change, admitted ->
-            assertTrue(admitted())
-            assertEquals(0.8, change.getJSONObject("point").getDouble("x"))
-            targetCalls++
-            true
-        }
-        rack.activate()
-        rack.observe(JSONObject().put("movieFocusMode", "AF-F").put("recording", true)
-            .put("nativeAFPointLocked", false))
-        assertTrue(rack.state.value.nativeAF.hasA)
-        assertTrue(rack.state.value.nativeAF.hasB)
-        assertTrue(rack.state.value.nativeAF.canRun)
-        assertTrue(rack.state.value.recording)
-        rack.armNativeTarget("A")
-        assertEquals("nativeAFArm", wire.requests.last().getString("kind"))
-        rack.captureNativeTarget(0.2, 0.5)
-        assertEquals(0.2, wire.requests.last().getJSONObject("nativeAFPoint").getDouble("x"))
-        rack.nativeDelay("2.5")
-        assertEquals(2.5, wire.requests.last().getDouble("nativeAFStartDelay"))
-        rack.goNativeTarget("A")
-        assertEquals("nativeAFGo", wire.requests.last().getString("kind"))
-        rack.runNativeTarget("B")
-        assertEquals("nativeAFRun", wire.requests.last().getString("kind"))
-        rack.cancelNativeDelay()
-        assertEquals("nativeAFCancel", wire.requests.last().getString("kind"))
-        wire.nativeAFChange = JSONObject().put("id", 7).put("mark", "B")
-            .put("point", JSONObject().put("x", 0.8).put("y", 0.5))
-        rack.observe(JSONObject().put("movieFocusMode", "AF-F"))
-        testScheduler.runCurrent()
-        assertEquals(1, targetCalls)
-        assertEquals(1, wire.requests.count { it.optString("kind") == "nativeAFComplete" })
+        val rack = FocusRackController(42, TestSharedPreferences(), backgroundScope, wire)
+        rack.openPanel()
         rack.observe(JSONObject())
-        testScheduler.runCurrent()
-        assertEquals(1, targetCalls, "An offered effect is never dispatched twice")
-        assertFalse(wire.requests.any { it.optString("kind") in setOf("run", "goTo", "nudge", "calibrate") })
+        assertTrue(rack.state.value.blocksOtherFocus)
+        rack.closePanel()
+        assertTrue(rack.state.value.blocksOtherFocus)
         rack.close()
-    }
-
-    @Test fun `native admission reads an immutable atomic snapshot on the command dispatcher`() = runTest {
-        val now = AtomicLong(0)
-        val wire = Wire().apply { busy = false; focusMode = "nativeAF"
-            nativeAFChange = JSONObject().put("id", 77).put("mark", "B")
-                .put("point", JSONObject().put("x", 0.8).put("y", 0.5)) }
-        val rack = FocusRackController(42, TestSharedPreferences(),
-            CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler)), wire,
-            observationNanos = now::get)
-        val completed = kotlinx.coroutines.CompletableDeferred<Result<Boolean>>()
-        rack.configureNativeAF { _, admitted ->
-            val result = runCatching {
-                val accepted = withContext(Dispatchers.Default) { admitted() }
-                val captured = wire.requests.last { it.optString("kind") == "nativeAFAdmission" }
-                assertFalse(captured.getBoolean("nativeAFPointLocked"), "Mutating the source object cannot change the captured receipt")
-                assertEquals(0.45, captured.getJSONObject("observation").getDouble("frameAgeSeconds"), 0.000001)
-                now.set(600_000_000L)
-                assertFalse(withContext(Dispatchers.Default) { admitted() }, "Snapshot freshness expires on the dispatcher too")
-                accepted
-            }
-            completed.complete(result)
-            result.getOrDefault(false)
-        }
-        rack.activate()
-        val raw = JSONObject().put("nativeAFPointLocked", false).put("frameAgeSeconds", 0.05)
-            .put("movieFocusMode", "AF-F")
-        rack.observe(raw)
-        raw.put("nativeAFPointLocked", true)
-        now.set(400_000_000L)
-        testScheduler.runCurrent()
-        assertTrue(completed.await().getOrThrow())
-        rack.close()
-    }
-
-    @Test fun `owner replacement restores opaque native targets and selected mode without target or record replay`() = runTest {
-        val checkpoint = AtomicReference<String?>(null)
-        val selection = AtomicReference<String?>(null)
-        val preferences = TestSharedPreferences()
-        val taskScope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
-        val firstWire = Wire().apply {
-            busy = false; focusMode = "nativeAF"; nativeCheckpointJSON = "opaque Swift checkpoint"
-        }
-        val first = FocusRackController(42, preferences, taskScope, firstWire,
-            nativeCheckpoint = checkpoint, selectedFocusMode = selection)
-        first.activate()
-        first.observe(JSONObject())
-        assertEquals("opaque Swift checkpoint", checkpoint.get())
-        assertEquals("nativeAF", selection.get())
-        first.close()
-        val replacementWire = Wire().apply { busy = false; expectedConnectionOwner = 43 }
-        val replacement = FocusRackController(43, preferences, taskScope, replacementWire,
-            nativeCheckpoint = checkpoint, selectedFocusMode = selection)
-        replacement.activate()
-        val restored = replacementWire.requests.first()
-        assertEquals("nativeAFRestoreCheckpoint", restored.getString("kind"))
-        assertEquals("opaque Swift checkpoint", restored.getString("nativeAFCheckpointJSON"))
-        assertEquals("nativeAF", restored.getString("focusMode"))
-        assertEquals("nativeAF", replacement.state.value.focusMode)
-        replacement.openPanel()
-        assertEquals("openPanel", replacementWire.requests.last().getString("kind"))
-        assertFalse(replacementWire.requests.any { it.optString("kind") in setOf(
-            "nativeAFGo", "nativeAFRun", "nativeAFCapture", "run", "goTo", "startRecording") })
-        assertNull(preferences.getString("focusRack.nativeAF", null), "Native targets stay in memory only")
+        val replacement = FocusRackController(43, TestSharedPreferences(), backgroundScope, Wire())
+        assertFalse(replacement.state.value.blocksOtherFocus)
         replacement.close()
     }
 
@@ -638,80 +538,57 @@ class FocusRackControllerTest {
     }
 
     @Test fun `suspended AF writers propagate cancellation and complete with an unconfirmed outcome`() = runTest {
-        for (native in listOf(false, true)) {
-            val wire = Wire().apply { busy = false }
-            val rack = FocusRackController(42, TestSharedPreferences(),
-                CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler)), wire)
-            val result = CompletableDeferred<Unit>()
-            lateinit var writerJob: Job
-            val reported = JSONObject().put("sessionID", "camera-owner")
-            rack.configureAFSettings { _, _ ->
-                writerJob = requireNotNull(currentCoroutineContext()[Job])
-                result.await()
-                reported
-            }
-            rack.configureNativeAF(completionInput = { reported }) { _, _ ->
-                writerJob = requireNotNull(currentCoroutineContext()[Job])
-                result.await()
-                true
-            }
-            rack.activate()
-            if (native) {
-                wire.nativeAFChange = JSONObject().put("id", 7).put("mark", "B")
-                    .put("point", JSONObject().put("x", 0.8).put("y", 0.5))
-            } else {
-                wire.afSettingsChange = JSONObject().put("id", 1).put("sessionID", "camera-owner")
-                    .put("property", "mode").put("expectedValue", "AF-S").put("value", "AF-F")
-                    .put("restoring", false)
-            }
-            try {
-                rack.observe(JSONObject().put("afSettings", reported))
-                testScheduler.runCurrent()
-                assertFalse(writerJob.isCompleted)
-                // Cancel the suspended operation without cancelling the controller's parent scope.
-                result.cancel(CancellationException("Transport operation cancelled"))
-                testScheduler.runCurrent()
-                assertTrue(writerJob.isCancelled, "Cancellation must not become a normally completed write")
-                val kind = if (native) "nativeAFComplete" else "afSettingsComplete"
-                val completion = wire.requests.single { it.optString("kind") == kind }
-                val failure = if (native) "nativeAFFailure" else "afFailure"
-                val message = if (native) "Target selection was cancelled before confirmation."
-                    else "AF setting change was cancelled before confirmation."
-                assertEquals(message, completion.getString(failure))
-                assertFalse(wire.requests.any { it.optString("kind") == "afSettingsDeferred" },
-                    "A cancelled writer may already have changed the camera")
-                if (native) assertEquals("camera-owner", completion.getJSONObject("afSettings").getString("sessionID"))
-            } finally {
-                rack.close()
-            }
+        val wire = Wire().apply { busy = false }
+        val rack = FocusRackController(42, TestSharedPreferences(),
+            CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler)), wire)
+        val result = CompletableDeferred<Unit>()
+        lateinit var writerJob: Job
+        val reported = JSONObject().put("sessionID", "camera-owner")
+        rack.configureAFSettings { _, _ ->
+            writerJob = requireNotNull(currentCoroutineContext()[Job])
+            result.await()
+            reported
+        }
+        rack.activate()
+        wire.afSettingsChange = JSONObject().put("id", 1).put("sessionID", "camera-owner")
+            .put("property", "mode").put("expectedValue", "AF-S").put("value", "AF-F")
+            .put("restoring", false)
+        try {
+            rack.observe(JSONObject().put("afSettings", reported))
+            testScheduler.runCurrent()
+            assertFalse(writerJob.isCompleted)
+            // Cancel the suspended operation without cancelling the controller's parent scope.
+            result.cancel(CancellationException("Transport operation cancelled"))
+            testScheduler.runCurrent()
+            assertTrue(writerJob.isCancelled, "Cancellation must not become a normally completed write")
+            val completion = wire.requests.single { it.optString("kind") == "afSettingsComplete" }
+            assertEquals("AF setting change was cancelled before confirmation.", completion.getString("afFailure"))
+            assertFalse(wire.requests.any { it.optString("kind") == "afSettingsDeferred" },
+                "A cancelled writer may already have changed the camera")
+        } finally {
+            rack.close()
         }
     }
 
     @Test fun `closing during a suspended AF write sends no completion to the retired owner`() = runTest {
-        for (native in listOf(false, true)) {
-            val wire = Wire().apply { busy = false }
-            val rack = FocusRackController(42, TestSharedPreferences(),
-                CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler)), wire)
-            val result = CompletableDeferred<Unit>()
-            var writerStopped = false
-            rack.configureAFSettings { _, _ ->
-                try { result.await(); JSONObject() } finally { writerStopped = true }
-            }
-            rack.configureNativeAF { _, _ ->
-                try { result.await(); true } finally { writerStopped = true }
-            }
-            rack.activate()
-            if (native) wire.nativeAFChange = JSONObject().put("id", 7)
-            else wire.afSettingsChange = JSONObject().put("id", 1)
-            rack.observe(JSONObject().put("afSettings", JSONObject()))
-            testScheduler.runCurrent()
-            val before = wire.requests.size
-            rack.close()
-            testScheduler.runCurrent()
-            assertTrue(writerStopped)
-            assertTrue(wire.closed)
-            assertEquals(before, wire.requests.size)
+        val wire = Wire().apply { busy = false }
+        val rack = FocusRackController(42, TestSharedPreferences(),
+            CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler)), wire)
+        val result = CompletableDeferred<Unit>()
+        var writerStopped = false
+        rack.configureAFSettings { _, _ ->
+            try { result.await(); JSONObject() } finally { writerStopped = true }
         }
+        rack.activate()
+        wire.afSettingsChange = JSONObject().put("id", 1)
+        rack.observe(JSONObject().put("afSettings", JSONObject()))
+        testScheduler.runCurrent()
+        val before = wire.requests.size
+        rack.close()
+        testScheduler.runCurrent()
+        assertTrue(writerStopped)
+        assertTrue(wire.closed)
+        assertEquals(before, wire.requests.size)
     }
 
     @Test fun `same value manual AF choice revokes an unsent automatic effect`() = runTest {
@@ -802,18 +679,14 @@ class FocusRackControllerTest {
         rack.close()
     }
 
-    @Test fun `malformed snapshots stop safely without committing a partial mode`() = runTest {
+    @Test fun `malformed snapshots stop safely without committing partial capabilities`() = runTest {
         for (field in listOf("canPause", "totalSteps")) {
             val wire = Wire()
-            val selectedMode = AtomicReference<String?>(null)
             val rack = FocusRackController(42, TestSharedPreferences(),
-                CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler)), wire,
-                selectedFocusMode = selectedMode)
+                CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler)), wire)
             rack.activate()
             try {
                 rack.observe(JSONObject())
-                assertEquals("timedRack", selectedMode.get())
-                wire.focusMode = "nativeAF"
                 wire.mutateReply = { reply ->
                     val snapshot = reply.getJSONObject("state")
                     if (field == "canPause") snapshot.getJSONObject("capabilities").remove(field)
@@ -822,7 +695,6 @@ class FocusRackControllerTest {
                 rack.observe(JSONObject())
                 assertEquals("stop", wire.requests.last().getString("kind"))
                 assertNotNull(rack.state.value.error)
-                assertEquals("timedRack", selectedMode.get())
                 assertFalse(rack.state.value.canPause)
                 assertFalse(rack.state.value.canNudge)
                 assertFalse(rack.state.value.canCaptureA)
@@ -831,45 +703,37 @@ class FocusRackControllerTest {
                 assertFalse(rack.state.value.canGoToB)
                 assertFalse(rack.state.value.canEdit)
                 assertFalse(rack.state.value.canReset)
-                assertFalse(rack.state.value.canNativeAutofocus)
                 assertTrue(rack.state.value.canStop)
             } finally { rack.close() }
         }
     }
 
-    @Test fun `malformed effect IDs dispatch neither writer even with another valid effect`() = runTest {
-        for (kind in listOf("afSettingsChange", "nativeAFChange", "both")) {
-            val wire = Wire()
-            val rack = FocusRackController(42, TestSharedPreferences(),
-                CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler)), wire)
-            var writes = 0
-            rack.configureAFSettings { _, _ -> writes += 1; JSONObject() }
-            rack.configureNativeAF { _, _ -> writes += 1; true }
-            rack.activate()
-            try {
-                wire.mutateReply = { reply ->
-                    if (kind == "both") reply.put("afSettingsChange", JSONObject().put("id", 1))
-                    reply.put(if (kind == "both") "nativeAFChange" else kind,
-                        JSONObject().put("id", "invalid"))
-                }
-                rack.observe(JSONObject().put("afSettings", JSONObject()))
-                testScheduler.runCurrent()
-                assertEquals(0, writes)
-                assertEquals("stop", wire.requests.last().getString("kind"))
-                assertNotNull(rack.state.value.error)
-            } finally { rack.close() }
-        }
+    @Test fun `a malformed AF effect ID aborts the write`() = runTest {
+        val wire = Wire()
+        val rack = FocusRackController(42, TestSharedPreferences(),
+            CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler)), wire)
+        var writes = 0
+        rack.configureAFSettings { _, _ -> writes += 1; JSONObject() }
+        rack.activate()
+        try {
+            wire.mutateReply = { reply ->
+                reply.put("afSettingsChange", JSONObject().put("id", "invalid"))
+            }
+            rack.observe(JSONObject().put("afSettings", JSONObject()))
+            testScheduler.runCurrent()
+            assertEquals(0, writes)
+            assertEquals("stop", wire.requests.last().getString("kind"))
+            assertNotNull(rack.state.value.error)
+        } finally { rack.close() }
     }
 
-    @Test fun `late malformed templates preserve stored settings and the native checkpoint`() = runTest {
+    @Test fun `late malformed templates preserve stored settings`() = runTest {
         val prefs = TestSharedPreferences()
         prefs.edit().putString("focusRack.timingTemplates.v1", "[]")
             .putString("focusRack.calibration.v1", "original").apply()
-        val checkpoint = AtomicReference<String?>("original")
         val wire = Wire()
         val rack = FocusRackController(42, prefs,
-            CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler)), wire,
-            nativeCheckpoint = checkpoint)
+            CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler)), wire)
         var writes = 0
         rack.configureAFSettings { _, _ -> writes += 1; JSONObject() }
         rack.activate()
@@ -877,7 +741,6 @@ class FocusRackControllerTest {
             wire.mutateReply = { reply ->
                 reply.put("templatesJSON", "replacement")
                     .put("calibrationJSON", "replacement")
-                    .put("nativeAFCheckpointJSON", "replacement")
                     .put("afSettingsChange", JSONObject().put("id", 1))
                     .put("templates", JSONArray().put(JSONObject()))
             }
@@ -886,7 +749,6 @@ class FocusRackControllerTest {
             assertEquals(0, writes)
             assertEquals("[]", prefs.getString("focusRack.timingTemplates.v1", null))
             assertEquals("original", prefs.getString("focusRack.calibration.v1", null))
-            assertEquals("original", checkpoint.get())
             assertEquals("stop", wire.requests.last().getString("kind"))
         } finally { rack.close() }
     }
@@ -908,30 +770,27 @@ class FocusRackControllerTest {
     }
 
     @Test fun `fresh valid observations recover reply failures without releasing lifecycle suspension`() = runTest {
-        for (effect in listOf("afSettingsChange", "nativeAFChange")) {
-            val wire = Wire()
-            val rack = FocusRackController(42, TestSharedPreferences(),
-                CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler)), wire)
-            var writes = 0
-            rack.configureAFSettings { _, _ -> writes += 1; JSONObject() }
-            rack.configureNativeAF { _, _ -> writes += 1; true }
-            rack.activate()
-            try {
-                wire.unavailable = true
-                rack.observe(JSONObject())
-                assertNotNull(rack.state.value.error)
-                wire.unavailable = false
-                wire.mutateReply = { it.put(effect, JSONObject().put("id", 1)) }
-                rack.observe(JSONObject().put("afSettings", JSONObject()))
-                testScheduler.runCurrent()
-                assertEquals(1, writes)
-                rack.interrupt()
-                wire.mutateReply = { it.put(effect, JSONObject().put("id", 2)) }
-                rack.observe(JSONObject().put("afSettings", JSONObject()))
-                testScheduler.runCurrent()
-                assertEquals(1, writes)
-            } finally { rack.close() }
-        }
+        val wire = Wire()
+        val rack = FocusRackController(42, TestSharedPreferences(),
+            CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler)), wire)
+        var writes = 0
+        rack.configureAFSettings { _, _ -> writes += 1; JSONObject() }
+        rack.activate()
+        try {
+            wire.unavailable = true
+            rack.observe(JSONObject())
+            assertNotNull(rack.state.value.error)
+            wire.unavailable = false
+            wire.mutateReply = { it.put("afSettingsChange", JSONObject().put("id", 1)) }
+            rack.observe(JSONObject().put("afSettings", JSONObject()))
+            testScheduler.runCurrent()
+            assertEquals(1, writes)
+            rack.interrupt()
+            wire.mutateReply = { it.put("afSettingsChange", JSONObject().put("id", 2)) }
+            rack.observe(JSONObject().put("afSettings", JSONObject()))
+            testScheduler.runCurrent()
+            assertEquals(1, writes)
+        } finally { rack.close() }
     }
 
 }

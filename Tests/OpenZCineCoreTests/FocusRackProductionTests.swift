@@ -25,7 +25,7 @@ private func productionWithMarks(delay: Double = 0) throws -> FocusRackEngine {
         let time = Double(index) * 0.05
         engine.observe(productionContext(time, sequence: Int64(index + 2)), at: time)
         let action = engine.nextAction(at: time)
-        engine.complete(runID: action.runID, commandID: index, outcome: 0, at: time + 0.02)
+        engine.complete(runID: action.runID, commandID: index, outcome: .complete, at: time + 0.02)
     }
     engine.observe(productionContext(0.2, sequence: 7), at: 0.2)
     try engine.capture(markID: "B", at: 0.2)
@@ -33,7 +33,7 @@ private func productionWithMarks(delay: Double = 0) throws -> FocusRackEngine {
     for index in 0..<4 {
         let time = 0.2 + Double(index) * 0.05
         let action = engine.nextAction(at: time)
-        engine.complete(runID: action.runID, commandID: index, outcome: 0, at: time + 0.02)
+        engine.complete(runID: action.runID, commandID: index, outcome: .complete, at: time + 0.02)
     }
     engine.observe(productionContext(0.4, sequence: 8), at: 0.4)
     return engine
@@ -77,7 +77,7 @@ private func productionWithMarks(delay: Double = 0) throws -> FocusRackEngine {
     let first = engine.nextAction(at: 0.4)
     engine.requestPause(at: 0.41)
     #expect(engine.state(at: 0.41).phase == .pausing)
-    engine.complete(runID: first.runID, commandID: 0, outcome: 0, at: 0.45)
+    engine.complete(runID: first.runID, commandID: 0, outcome: .complete, at: 0.45)
     #expect(engine.state(at: 0.45).stepPosition == 1)
     #expect(engine.state(at: 0.45).phase == .paused)
     #expect(engine.nextAction(at: 50).kind == "wait")
@@ -107,7 +107,7 @@ private func productionWithMarks(delay: Double = 0) throws -> FocusRackEngine {
         #expect(action.commandID == index)
         #expect(action.runID == first.runID)
         #expect(action.signedPulses == 16)
-        engine.complete(runID: action.runID, commandID: index, outcome: 0, at: time + 0.02)
+        engine.complete(runID: action.runID, commandID: index, outcome: .complete, at: time + 0.02)
     }
     #expect(engine.state(at: 102).phase == .complete)
     #expect(engine.state(at: 102).stepPosition == 4)
@@ -138,7 +138,7 @@ private func productionWithMarks(delay: Double = 0) throws -> FocusRackEngine {
     try engine.run(reverse: false, at: 0.4)
     let action = engine.nextAction(at: 0.4)
     engine.requestStop(at: 0.41)
-    engine.complete(runID: action.runID, commandID: 0, outcome: 4, at: 0.42)
+    engine.complete(runID: action.runID, commandID: 0, outcome: .cancelledUnconfirmed, at: 0.42)
     try engine.applyTemplate(restored[0], at: 0.43)
     let state = engine.state(at: 0.43)
     #expect(state.program.marks.isEmpty)
@@ -155,7 +155,7 @@ private func productionWithMarks(delay: Double = 0) throws -> FocusRackEngine {
     let action = engine.nextAction(at: 0.4)
     #expect(throws: FocusRackError.movementPending) { try engine.discardMarks(at: 0.405) }
     engine.requestStop(at: 0.41)
-    engine.complete(runID: action.runID, commandID: 0, outcome: 4, at: 0.42)
+    engine.complete(runID: action.runID, commandID: 0, outcome: .cancelledUnconfirmed, at: 0.42)
     var disconnected = productionContext(0.43, sequence: 9)
     disconnected.connected = false
     disconnected.focusSettled = false
@@ -472,8 +472,18 @@ private func waitForRack(_ condition: () async -> Bool) async throws {
     await controller.observe(cameraObservation(2))
     try await controller.handle(.nudge(towardNear: false, steps: 10))
     try await waitForRack { camera.driveCount == 1 }
+    let queued = controller.makeIntentTicket()
+    controller.lockInterface()
     try await controller.handle(.pause)
     #expect((await controller.snapshot()).phase == .pausing)
+    await #expect(throws: FocusRackError.referenceUnavailable) {
+        try await controller.handle(.resume)
+    }
+    controller.unlockInterface()
+    await #expect(throws: FocusRackError.referenceUnavailable) {
+        try await controller.handle(.resume, ticket: queued)
+    }
+    controller.lockInterface()
     #expect(camera.stopCount == 0)
     controller.requestStop()
     #expect(camera.stopCount == 1)
@@ -603,7 +613,10 @@ func rackControllerCloseWaitsForTheNativeOutcomeWithoutLosingUncertainty(
     await controller.close()
 }
 
-@Test func rackRecordingStopObservationRevokesAnAtomicQueuedMovementIntent() async throws {
+@Test(arguments: [false, nil] as [Bool?])
+func rackRecordingStopObservationRevokesAnAtomicQueuedMovementIntent(recordingNow: Bool?)
+    async throws
+{
     let camera = RackFakeCamera()
     let controller = FocusRackController(driver: camera.access, clock: camera.clock)
     var recording = cameraObservation(1)
@@ -613,9 +626,10 @@ func rackControllerCloseWaitsForTheNativeOutcomeWithoutLosingUncertainty(
     recording.frameSequence = 2
     try await controller.handle(
         .capture(markID: "A", expectedFrameSequence: 2), observation: recording)
+    var next = cameraObservation(3)
+    next.recording = recordingNow
     await #expect(throws: FocusRackError.referenceUnavailable) {
-        try await controller.handle(
-            .nudge(towardNear: false, steps: 4), observation: cameraObservation(3))
+        try await controller.handle(.nudge(towardNear: false, steps: 4), observation: next)
     }
     #expect(camera.driveCount == 0)
     #expect((await controller.snapshot()).stepPosition == 0)
@@ -740,7 +754,7 @@ func rackControllerCloseWaitsForTheNativeOutcomeWithoutLosingUncertainty(
     context.recording = true
     engine.observe(context, at: 0.5)
     let state = engine.state(at: 0.5)
-    #expect(state.primary.title == "Run B→A")
+    #expect(state.primary.title == "Run B to A")
     #expect(state.primary.detail == "Fastest")
     #expect(state.pullBToA?.detail == "2 s pull")
     #expect(state.primary.disabledReason == "Go to B first")
@@ -759,7 +773,7 @@ func rackControllerCloseWaitsForTheNativeOutcomeWithoutLosingUncertainty(
     state.updateTimedActions(recording: true, ready: true)
     #expect(state.pullAToB?.enabled == false)
     #expect(state.pullBToA?.enabled == true)
-    #expect(state.pullBToA?.title == "Run B→A")
+    #expect(state.pullBToA?.title == "Run B to A")
     #expect(state.playbackInstruction == nil)
     state.admissionMessage = "Unsupported timing"
     state.updateTimedActions(recording: true, ready: true)
@@ -804,6 +818,11 @@ private func controllerWithTwoMarks(
     let camera = RackFakeCamera()
     let controller = try await controllerWithTwoMarks(camera)
     var recording = cameraObservation(4)
+    recording.recording = nil
+    await #expect(throws: FocusRackError.recordingInProgress) {
+        try await controller.handle(.calibrate, observation: recording)
+    }
+    #expect(await controller.snapshot().calibration?.enabled == false)
     recording.recording = true
     await #expect(throws: FocusRackError.recordingInProgress) {
         try await controller.handle(.calibrate, observation: recording)
@@ -957,15 +976,35 @@ func rackPendingReadWaitsOnlyForSafetyAgeAndRetainsEveryOtherGate(disposition: S
     await controller.close()
 }
 
-@Test(arguments: [false, true])
-func rackStopOrControlLossDuringHeldPreflightCannotActivateTheLens(controlLoss: Bool) async throws {
+@Test func rackLockCancelsCountdownWithoutDiscardingTheMarksOrRestarting() async throws {
+    let camera = RackFakeCamera()
+    let controller = try await controllerWithTwoMarks(camera)
+    try await controller.handle(.updateTiming(.init(delay: 1)))
+    try await controller.handle(.run(direction: .bToA))
+    try await waitForRack { await controller.snapshot().phase == .countdown }
+    controller.lockInterface()
+    controller.unlockInterface()
+    await controller.observe(cameraObservation(4))
+    let state = await controller.snapshot()
+    #expect(!state.busy)
+    #expect(state.referenceValid && state.stepPosition == 2)
+    #expect(state.program.marks.count == 2)
+    #expect(camera.driveCount == 2)
+    await controller.close()
+}
+
+@Test(arguments: ["controlLoss", "stop", "lock"])
+func rackStopOrControlLossDuringHeldPreflightCannotActivateTheLens(reason: String) async throws {
     let camera = RackFakeCamera()
     let controller = try await controllerWithTwoMarks(camera)
     camera.holdNextSafetyRead()
     let reads = camera.readCount
     try await controller.handle(.run(direction: .bToA))
     try await waitForRack { camera.readCount > reads }
-    if controlLoss {
+    if reason == "lock" {
+        controller.lockInterface()
+        controller.unlockInterface()
+    } else if reason == "controlLoss" {
         var lost = cameraObservation(4)
         lost.foregroundOwner = false
         await controller.observe(lost)
@@ -1326,12 +1365,12 @@ func rackNudgeProgressCountsAcknowledgedFineStepsAndIgnoresElapsedTime(
         let action = engine.nextAction(at: now)
         #expect(action.signedPulses == (towardNear ? -16 : 16))
         if index == 3 {
-            engine.complete(runID: action.runID - 1, commandID: index, outcome: 0, at: now)
-            engine.complete(runID: action.runID, commandID: index - 1, outcome: 0, at: now)
+            engine.complete(runID: action.runID - 1, commandID: index, outcome: .complete, at: now)
+            engine.complete(runID: action.runID, commandID: index - 1, outcome: .complete, at: now)
             #expect(engine.state(at: now + 1).nudgeProgress?.percent == 3 * 100 / steps)
         }
         now += 0.02
-        engine.complete(runID: action.runID, commandID: index, outcome: 0, at: now)
+        engine.complete(runID: action.runID, commandID: index, outcome: .complete, at: now)
         if index < steps - 1 {
             #expect(engine.state(at: now).nudgeProgress?.percent == (index + 1) * 100 / steps)
             #expect(engine.state(at: now).capabilities.canStop)
@@ -1346,8 +1385,10 @@ func rackNudgeProgressCountsAcknowledgedFineStepsAndIgnoresElapsedTime(
     #expect(completed.message.isEmpty)
 }
 
-@Test(arguments: [0, 3, 4])
-func rackNudgeProgressRemainsDuringStopSettlementWithoutCreditingUnknownMovement(outcome: Int)
+@Test(arguments: [NikonFocusRackDriveOutcome.complete, .cancelledReady, .cancelledUnconfirmed])
+func rackNudgeProgressRemainsDuringStopSettlementWithoutCreditingUnknownMovement(
+    outcome: NikonFocusRackDriveOutcome
+)
     throws
 {
     var engine = try progressNudge()
@@ -1355,7 +1396,7 @@ func rackNudgeProgressRemainsDuringStopSettlementWithoutCreditingUnknownMovement
     for index in 0..<3 {
         let action = engine.nextAction(at: now)
         now += 0.02
-        engine.complete(runID: action.runID, commandID: index, outcome: 0, at: now)
+        engine.complete(runID: action.runID, commandID: index, outcome: .complete, at: now)
     }
     let held = engine.nextAction(at: now)
     engine.requestStop(at: now + 0.001)
@@ -1365,10 +1406,10 @@ func rackNudgeProgressRemainsDuringStopSettlementWithoutCreditingUnknownMovement
     engine.complete(runID: held.runID, commandID: 3, outcome: outcome, at: now + 0.02)
     let settled = engine.state(at: now + 0.02)
     #expect(settled.nudgeProgress == nil)
-    #expect(settled.completedSteps == (outcome == 0 ? 4 : 3))
-    #expect(settled.stepPosition == (outcome == 0 ? 4 : nil))
-    if outcome != 0 { #expect(!settled.message.isEmpty) }
-    engine.complete(runID: held.runID, commandID: 3, outcome: 0, at: now + 0.03)
+    #expect(settled.completedSteps == (outcome == .complete ? 4 : 3))
+    #expect(settled.stepPosition == (outcome == .complete ? 4 : nil))
+    if outcome != .complete { #expect(!settled.message.isEmpty) }
+    engine.complete(runID: held.runID, commandID: 3, outcome: .complete, at: now + 0.03)
     #expect(engine.state(at: now + 0.03).nudgeProgress == nil)
     #expect(engine.state(at: now + 0.03).stepPosition == settled.stepPosition)
 }
@@ -1378,14 +1419,15 @@ func rackNudgeProgressRemainsDuringStopSettlementWithoutCreditingUnknownMovement
     for index in 0..<3 {
         let time = Double(index) * 0.02
         let action = interrupted.nextAction(at: time)
-        interrupted.complete(runID: action.runID, commandID: index, outcome: 0, at: time + 0.02)
+        interrupted.complete(
+            runID: action.runID, commandID: index, outcome: .complete, at: time + 0.02)
     }
     let held = interrupted.nextAction(at: 0.06)
     interrupted.interrupt(reason: "Synthetic reference lost.", at: 0.061)
     #expect(interrupted.state(at: 0.061).busy)
     #expect(interrupted.state(at: 0.061).nudgeProgress?.percent == 30)
     #expect(!interrupted.state(at: 0.061).referenceValid)
-    interrupted.complete(runID: held.runID, commandID: 3, outcome: 0, at: 0.08)
+    interrupted.complete(runID: held.runID, commandID: 3, outcome: .complete, at: 0.08)
     #expect(interrupted.state(at: 0.08).nudgeProgress == nil)
     #expect(!interrupted.state(at: 0.08).referenceValid)
 
@@ -1398,7 +1440,7 @@ func rackNudgeProgressRemainsDuringStopSettlementWithoutCreditingUnknownMovement
         let time = 0.4 + Double(index) * 0.03
         engine.observe(productionContext(time), at: time)
         let action = engine.nextAction(at: time)
-        engine.complete(runID: action.runID, commandID: index, outcome: 0, at: time + 0.02)
+        engine.complete(runID: action.runID, commandID: index, outcome: .complete, at: time + 0.02)
     }
     #expect(engine.state(at: 0.51).message.isEmpty)
     try engine.run(reverse: true, at: 0.51)

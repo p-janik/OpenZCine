@@ -107,6 +107,12 @@ swift-check: swift-lint swift-test
 conformance-ios udid result="":
     xcodebuild -project ios/Runner.xcodeproj -scheme RunnerUIReview -destination 'platform=iOS Simulator,id={{udid}}' -parallel-testing-enabled NO {{ if result != "" { "-resultBundlePath " + result } else { "" } }} test
 
+# One simulator build, then OpenCine's catalog sync (S13-001); commit the catalog it changes.
+# Sync ios/Runner/Localizable.xcstrings with the strings the app's Swift sources look up.
+strings-sync derived="build/strings-derived-data":
+    xcodebuild -project ios/Runner.xcodeproj -scheme Runner -destination 'generic/platform=iOS Simulator' -derivedDataPath {{derived}} CODE_SIGNING_ALLOWED=NO ARCHS=arm64 ONLY_ACTIVE_ARCH=YES build
+    ../OpenCine/scripts/sync-string-catalogs.sh --catalog ios/Runner/Localizable.xcstrings --objects {{derived}}/Build/Intermediates.noindex/Runner.build/Debug-iphonesimulator/Runner.build
+
 # Build the native iOS app for the simulator.
 ios-build:
     xcodebuild -project ios/Runner.xcodeproj -scheme Runner -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
@@ -117,6 +123,10 @@ ios-build:
 # one suite (scripts/ios-test.sh says which options reach which call).
 ios-test *args:
     ./scripts/ios-test.sh {{args}}
+
+# Build the Mac Catalyst camera module for the OpenCine desktop app (MACOS_DERIVED_DATA_PATH sets derived data).
+macos-build *args:
+    ./scripts/macos-build.sh {{args}}
 
 # Build the watchOS companion app for the simulator.
 watch-build:
@@ -181,9 +191,9 @@ lint: swift-lint
 # Run production Swift tests.
 test: swift-test
 
-# Run timed-rack, Native AF, automatic AF settings, mode policy and wire regressions.
+# Run timed-rack, automatic AF settings, mode policy and wire regressions.
 focus-rack-test:
-    swift test --filter 'rack|FocusRack|NativeAFRack|FocusControlMode|FocusAFSettings'
+    swift test --filter 'rack|FocusRack|FocusControlMode|FocusAFSettings'
 
 # Explain how to run the native production app without invoking prototype tooling.
 run:

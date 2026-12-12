@@ -49,6 +49,11 @@ internal class AppNikonConnectPort(
     /** Root-owned adapter, shared by pairing, cameras and the monitor. */
     private val commonServices: (com.opencapture.opencine.nikon.CameraSession, NikonOpenCineSession) -> com.opencapture.opencine.core.CameraServices = { _, _ -> com.opencapture.opencine.core.CameraServices() },
     private val commonSession: (com.opencapture.opencine.nikon.CameraSession) -> NikonOpenCineSession = { NikonOpenCineSession(it, scope) },
+    /**
+     * Runs before every connect dials: the app waits until a closed Multiview's members finished
+     * their CloseSession and the settle after it, so a single-camera Init never lands inside it.
+     */
+    private val beforeConnect: suspend () -> Unit = {},
 ) : NikonConnectPort {
     override val sightings = MutableStateFlow<List<NikonSighting>>(emptyList())
     override val phase = MutableStateFlow<Pair<NikonConnectionPhase, String?>?>(null)
@@ -75,6 +80,13 @@ internal class AppNikonConnectPort(
             updateDiscovery()
         }
 
+    /** Multiview is open: its members own their bodies, and the list neither listens nor dials. */
+    var multiviewOpen: Boolean = false
+        set(value) {
+            field = value
+            updateDiscovery()
+        }
+
     /** Both modes listen the same way here: pairing runs its own wizard search (not this port). */
     override fun startDiscovery(mode: DiscoveryMode) {
         requested = true
@@ -87,7 +99,7 @@ internal class AppNikonConnectPort(
     }
 
     private fun updateDiscovery() {
-        if (!(requested && pageVisible)) {
+        if (!(requested && pageVisible && !multiviewOpen)) {
             connector.stopDiscovery()
             sightingsJob?.cancel()
             sightingsJob = null
@@ -149,6 +161,7 @@ internal class AppNikonConnectPort(
     override suspend fun connect(request: NikonConnectRequest): NikonConnection = connect(request, takingOverConfirmed = false)
 
     override suspend fun connect(request: NikonConnectRequest, takingOverConfirmed: Boolean): NikonConnection {
+        beforeConnect()
         var apSsid: String? = null
         var apKey: String? = null
         val record: SavedCameraRecord =
@@ -208,7 +221,7 @@ internal class AppNikonConnectPort(
                             .copy(actions = listOf(RecoveryAction.OpenSettings, RecoveryAction.Retry)),
                     )
                 } else {
-                    failure(ConnectionFailure.Reason.Other, "connect.failed", error.message.orEmpty())
+                    failure(error.reason, "connect.failed", error.message.orEmpty(), usb = record.transport == SavedCameraTransport.USB_C)
                 }
             }
         onPaired(paired)
@@ -225,8 +238,25 @@ internal class AppNikonConnectPort(
     /** A fresh presence sweep: the list's held rows can predate the phone that went live. */
     override suspend fun currentHolder(host: String): String? = connector.currentHolder(host)
 
-    private fun failure(reason: ConnectionFailure.Reason, code: String, message: String): NikonConnectException {
-        val failure = NikonIntegration.failure(reason, code, message)
+    /**
+     * The card for a failed connect, headed by its cause (OpenCine #477). A cable that did not open
+     * adds the USB power delivery tip. Android asks for USB access per attachment in a system
+     * prompt that Settings does not hold, so that card offers Retry, which asks again.
+     */
+    private fun failure(reason: ConnectionFailure.Reason, code: String, message: String, usb: Boolean = false): NikonConnectException {
+        val tip =
+            if (usb && (reason == ConnectionFailure.Reason.Other || reason == ConnectionFailure.Reason.TimedOut)) {
+                " " + copy.text(R.string.conn_usb_power_delivery_tip)
+            } else {
+                ""
+            }
+        val headed = NikonIntegration.failure(reason, code, message + tip, usb)
+        val failure =
+            if (reason == ConnectionFailure.Reason.Permission(ConnectionFailure.Permission.USB)) {
+                headed.copy(actions = listOf(RecoveryAction.Retry))
+            } else {
+                headed
+            }
         return NikonConnectException(
             if (offersDiagnostics) {
                 failure.copy(actions = failure.actions + RecoveryAction.Integration(DIAGNOSTICS, "Share diagnostics"))
@@ -252,7 +282,12 @@ internal class AppNikonConnectPort(
                 NikonConnectionPhase.HANDSHAKING to copy.text(R.string.conn_handshaking_detail, phase.title)
             is SavedCameraPhase.Pairing -> NikonConnectionPhase.PAIRING to copy.text(R.string.conn_pairing_detail, phase.title)
             is SavedCameraPhase.ConfirmOnCamera ->
-                NikonConnectionPhase.CONFIRM_ON_CAMERA to copy.text(R.string.conn_confirm_detail, phase.title)
+                NikonConnectionPhase.CONFIRM_ON_CAMERA to
+                    (
+                        phase.pin?.trim()?.takeIf { it.isNotEmpty() }
+                            ?.let { copy.text(R.string.conn_confirm_code_detail, phase.title, it) }
+                            ?: copy.text(R.string.conn_confirm_detail, phase.title)
+                    )
             is SavedCameraPhase.Reconnecting ->
                 NikonConnectionPhase.HANDSHAKING to copy.text(R.string.conn_reconnecting_detail, phase.title)
         }

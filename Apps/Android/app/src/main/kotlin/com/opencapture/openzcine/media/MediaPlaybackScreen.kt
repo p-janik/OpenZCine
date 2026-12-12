@@ -2,6 +2,7 @@
 
 package com.opencapture.openzcine.media
 
+import androidx.compose.ui.res.stringResource
 import android.content.Context
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -19,6 +20,8 @@ import androidx.compose.ui.unit.dp
 import com.opencapture.monitorui.MonitorAssistTool
 import com.opencapture.monitorui.MonitorPlaybackInteractionOptions
 import com.opencapture.opencine.appkit.*
+import com.opencapture.opencine.appkitnative.MonitorReferencePlaybackAction
+import com.opencapture.opencine.appkitnative.MonitorReferenceStore
 import com.opencapture.opencine.cameracontrols.*
 import com.opencapture.opencine.media.*
 import com.opencapture.opencine.nikon.NikonMediaClipRecord
@@ -27,6 +30,7 @@ import com.opencapture.openzcine.ExposureAssistCameraInput
 import com.opencapture.openzcine.LiveDesign
 import com.opencapture.openzcine.NikonAssists
 import com.opencapture.openzcine.NikonLutOptions
+import com.opencapture.openzcine.R
 import com.opencapture.openzcine.chromeStyle
 import com.opencapture.openzcine.diagnostics.AndroidDiagnosticEvent
 import com.opencapture.openzcine.FeedLutSelection
@@ -65,6 +69,7 @@ internal fun MediaPlaybackScreen(
     sourceCurrent: () -> Boolean = { true },
     captureRecord: ((MonitorMediaRecord<NikonLibraryClip>) -> MonitorPlaybackAdmission)? = null,
     captureDeletion: ((MonitorMediaRecord<NikonLibraryClip>, suspend () -> Boolean) -> MonitorOperatorPlaybackDeletionRequest?)? = null,
+    referenceStore: MonitorReferenceStore? = null,
 ): Unit {
     val actualLibrary = library ?: run {
         com.opencapture.opencine.cameracontrols.MonitorOperatorMediaUnavailable(close = onClose); return
@@ -102,10 +107,12 @@ internal fun MediaPlaybackScreen(
     var deliveryPopup by remember(actualLibrary, initial.id) { mutableStateOf<NikonDeliverySelection?>(null) }
     fun share(record: MonitorMediaRecord<NikonLibraryClip>) {
         if (coordinator.isActive) return
-        val lut = assists.lut
+        val lut = assists.effectiveLut
         val label = when (lut) {
+            null -> null
             is FeedLutSelection.BuiltIn -> lut.value.label
             is FeedLutSelection.Stored -> lutLibrary?.displayName(lut.value)
+            is FeedLutSelection.SharedByHost -> null
         }
         deliveryPopup = mediaDelivery.selection(listOf(record), actualLibrary, initial, connectionOwner, capture.source,
             capture.record, selectedLut = lut.takeIf { label != null }, lutLabel = label)
@@ -128,7 +135,7 @@ internal fun MediaPlaybackScreen(
     val entry = (source?.preparation as? MediaTransferPreparation.Ready)?.entry
     val picture = if (logical != null && native != null && source != null && entry != null) key(source.token) {
         rememberNikonPlaybackPicture(logical, native, source.token, entry, assists,
-            exposureAssistCameraInput, operatorSettings, lutLibrary, scope)
+            exposureAssistCameraInput, operatorSettings, lutLibrary, scope, referenceEnabled = referenceStore != null)
     } else null
     val cover = deliveryPopup != null
     val usage = remember(context) { MonitorToolUsagePreferences(
@@ -195,9 +202,14 @@ internal fun MediaPlaybackScreen(
             initialChromeVisible = true,
             interaction = picture?.interaction ?: MonitorPlaybackInteractionOptions(
                 doubleTapResetsZoom = true, continuousPanBounds = true, zoomAgainstCanvas = true),
+            referenceAction = {
+                if (referenceStore != null && picture != null && !cover && !closing && !redDownloadPresented) {
+                    MonitorReferencePlaybackAction(referenceStore, picture.canCaptureReference, picture.captureReference)
+                }
+            },
             picture = { _, _, geometry -> picture?.picture?.invoke(geometry) })
         MonitorOperatorDeliveryHost(deliveryPopup, onDismissPopup = { deliveryPopup = null }, coordinator)
-        if (closing) PlaybackLoading("Closing camera media…")
+        if (closing) PlaybackLoading(stringResource(R.string.ui_closing_camera_media))
         if (redDownloadPresented && lutLibrary != null) {
             com.opencapture.openzcine.lut.RedLutDownloadScreen(
                 lutLibrary = lutLibrary,

@@ -25,6 +25,8 @@ import com.opencapture.monitorui.MonitorAspectGuideFrames
 import com.opencapture.monitorui.MonitorFeedCrosshair
 import com.opencapture.monitorui.MonitorFeedGrid
 import com.opencapture.monitorui.MonitorGuideAspect
+import com.opencapture.monitorui.MonitorGuideSafeAreas
+import com.opencapture.monitorui.MonitorGuideStyle
 import com.opencapture.monitorui.MonitorScopeRect
 import com.opencapture.opencine.media.MonitorDesqueezeDirection
 import com.opencapture.openzcine.settings.LocalFramingAssistConfiguration
@@ -40,10 +42,17 @@ internal data class LocalFramingRenderPlan(
     val guides: Set<MonitorGuideAspect>,
     /** Dims the inverse union of [guides] inside [presentationRect]. */
     val drawsInverseGuideMask: Boolean,
+    /** Action safe and title safe inside each of [guides]; none while no guide is drawn. */
+    val guideSafeAreas: MonitorGuideSafeAreas,
     val drawsRuleOfThirds: Boolean,
     val drawsPhiGrid: Boolean,
     val drawsDiagonalGrid: Boolean,
     val drawsCenterCrosshair: Boolean,
+    /** The taking frame among [guides], drawn solid while the rest draw dashed. */
+    val primaryGuide: MonitorGuideAspect? = null,
+    /** Opacity, matte, frame scale and custom ratio for every guide, grid and crosshair line. */
+    val guideStyle: MonitorGuideStyle = MonitorGuideStyle.STANDARD,
+    val drawsFourByFourGrid: Boolean = false,
 )
 
 /**
@@ -73,10 +82,14 @@ internal fun localFramingRenderPlan(
         presentationRect = presentationRect,
         guides = guides,
         drawsInverseGuideMask = configuration.guideMaskEnabled && guides.isNotEmpty(),
+        guideSafeAreas = if (guides.isEmpty()) MonitorGuideSafeAreas.STANDARD else configuration.guideSafeAreas,
         drawsRuleOfThirds = drawsGrid && configuration.ruleOfThirdsEnabled,
         drawsPhiGrid = drawsGrid && configuration.phiGridEnabled,
         drawsDiagonalGrid = drawsGrid && configuration.diagonalGridEnabled,
         drawsCenterCrosshair = configuration.centerCrosshairEnabled,
+        primaryGuide = configuration.primaryGuide?.takeIf { it in guides },
+        guideStyle = configuration.guideStyle,
+        drawsFourByFourGrid = drawsGrid && configuration.fourByFourGridEnabled,
     )
 }
 
@@ -191,9 +204,11 @@ internal fun LocalFramingAssistOverlay(
             }
         if (plan != null) {
             val feed = plan.presentationRect
-            MonitorAspectGuideFrames(plan.guides, feed, plan.drawsInverseGuideMask)
-            MonitorFeedGrid(feed, plan.drawsRuleOfThirds, plan.drawsPhiGrid, plan.drawsDiagonalGrid)
-            if (plan.drawsCenterCrosshair) MonitorFeedCrosshair(feed)
+            MonitorAspectGuideFrames(plan.guides, feed, plan.drawsInverseGuideMask, safeAreas = plan.guideSafeAreas,
+                primary = plan.primaryGuide, style = plan.guideStyle)
+            MonitorFeedGrid(feed, plan.drawsRuleOfThirds, plan.drawsPhiGrid, plan.drawsDiagonalGrid,
+                fourByFour = plan.drawsFourByFourGrid, style = plan.guideStyle)
+            if (plan.drawsCenterCrosshair) MonitorFeedCrosshair(feed, style = plan.guideStyle)
             splitComparison?.let { split ->
                 Canvas(Modifier.fillMaxSize()) { drawSplitDivider(feed, split) }
                 SplitComparisonLabels(feed, split)

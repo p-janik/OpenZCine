@@ -17,53 +17,56 @@ enum StartupConnectionCopy {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return trimmed }
         let checkTheLink =
-            path == .usbC || path == .hdmiCapture ? "Check the cable" : "Check Wi‑Fi"
+            path == .usbC || path == .hdmiCapture
+            ? localized("Check the cable") : localized("Check Wi‑Fi")
 
         let lower = trimmed.lowercased()
         if lower.contains("imagecapturecore") {
             // Raw ICC error (e.g. -21400 on a stale USB session): the app retries with a session
             // recycle automatically, so reaching the operator means even that failed.
-            return "The USB link got stuck. Unplug the cable, plug it back in, and try again."
+            return localized(
+                "The USB link got stuck. Unplug the cable, plug it back in, and try again.")
         }
         if lower.contains("ptp-ip") || lower.contains("ptp ip") {
             if lower.contains("no") && (lower.contains("service") || lower.contains("answered")) {
-                return "Couldn't reach the camera. \(checkTheLink) and try again."
+                return localized("Couldn't reach the camera. \(checkTheLink) and try again.")
             }
             if lower.contains("handshake") || lower.contains("rejected") {
-                return "The camera didn't accept the connection. Check Connect to PC and try again."
+                return localized(
+                    "The camera didn't accept the connection. Check Connect to PC and try again.")
             }
             if lower.contains("desync") || lower.contains("invalid") {
-                return "Lost contact with the camera. Try connecting again."
+                return localized("Lost contact with the camera. Try connecting again.")
             }
         }
         if lower.contains("bonjour") || lower.contains("_ptp._tcp")
             || lower.contains("subnet probe")
         {
-            return "Searching nearby networks for your camera…"
+            return localized("Searching nearby networks for your camera…")
         }
         if lower.contains("scanning bonjour") {
-            return "Searching for cameras on your Wi‑Fi…"
+            return localized("Searching for cameras on your Wi‑Fi…")
         }
         if lower.contains("probing local subnets")
             || lower.contains("checking ") && lower.contains("ptp-ip port")
         {
-            return "Still searching your network for cameras…"
+            return localized("Still searching your network for cameras…")
         }
         if lower.contains("personal hotspot bridge") {
-            return "iPhone hotspot is active. Waiting for your camera to appear…"
+            return localized("iPhone hotspot is active. Waiting for your camera to appear…")
         }
         if lower.contains("enter the camera ip") || lower.contains("nikon zr wi-fi") {
-            return "Enter the camera's IP address, or join its Wi‑Fi network first."
+            return localized("Enter the camera's IP address, or join its Wi‑Fi network first.")
         }
         if lower.contains("local network") && lower.contains("blocked") {
             return
                 "OpenZCine needs local network access. Allow it in Settings → OpenZCine → Local Network."
         }
         if lower.contains("timed out") {
-            return "The camera didn't respond in time. \(checkTheLink) and try again."
+            return localized("The camera didn't respond in time. \(checkTheLink) and try again.")
         }
         if lower.contains("closed the connection") {
-            return "The camera ended the connection. Try again."
+            return localized("The camera ended the connection. Try again.")
         }
         if trimmed.contains("‹") {
             return trimmed.components(separatedBy: "‹").first?
@@ -148,7 +151,7 @@ enum StartupWizardContent {
         case .cameraAccessPoint:
             return [
                 CameraPairingInstruction(
-                    title: "On camera", icon: .camera,
+                    title: localized("On camera"), icon: .camera,
                     lines: tight
                         ? ["Keep the SSID & key screen visible"]
                         : [
@@ -157,7 +160,7 @@ enum StartupWizardContent {
                         ]
                 ),
                 CameraPairingInstruction(
-                    title: "On iPhone", icon: .phone,
+                    title: localized("On iPhone"), icon: .phone,
                     lines: tight
                         ? ["Tap Connect my camera, then scan the SSID & key to join"]
                         : [
@@ -171,7 +174,7 @@ enum StartupWizardContent {
             // halves overflowed). The iPhone hotspot step lives in the subtitle.
             return [
                 CameraPairingInstruction(
-                    title: "On camera", icon: .camera,
+                    title: localized("On camera"), icon: .camera,
                     lines: [
                         "Connect to computer → Network settings",
                         "Create Profile → name your profile",
@@ -183,19 +186,21 @@ enum StartupWizardContent {
         case .usbC:
             return [
                 CameraPairingInstruction(
-                    title: "On camera", icon: .camera,
+                    title: localized("On camera"), icon: .camera,
                     lines: tight
                         ? [
                             "Plug the camera into this device with USB-C",
                             "Confirm any connection prompt on the camera",
+                            "Turn off USB power delivery in its setup menu",
                         ]
                         : [
                             "Plug the camera into this device with a USB-C cable",
                             "If the camera shows a connection prompt, confirm it",
+                            "Turn off USB power delivery in the camera's setup menu, or this device ends up powering the camera",
                         ]
                 ),
                 CameraPairingInstruction(
-                    title: "On iPhone", icon: .phone,
+                    title: localized("On iPhone"), icon: .phone,
                     lines: tight
                         ? ["Tap Allow when iOS asks for camera access"]
                         : [
@@ -209,14 +214,14 @@ enum StartupWizardContent {
             // so this step is a check, not an action.
             return [
                 CameraPairingInstruction(
-                    title: "On camera", icon: .camera,
+                    title: localized("On camera"), icon: .camera,
                     lines: [
                         "Confirm the camera joined the network",
                         "IP address → Obtain automatically",
                     ]
                 ),
                 CameraPairingInstruction(
-                    title: "On iPhone", icon: .phone,
+                    title: localized("On iPhone"), icon: .phone,
                     lines: tight
                         ? ["Be on the same network, then find your camera"]
                         : [
@@ -239,19 +244,26 @@ enum StartupWizardContent {
         switch transport {
         case .cameraAccessPoint:
             return tight
-                ? "Point your phone at the camera's SSID & key screen to join it, no typing."
-                : "The camera now shows its Wi‑Fi SSID and key. Scan that screen with your phone and OpenZCine joins the camera's network for you, no typing."
+                ? localized(
+                    "Point your phone at the camera's SSID & key screen to join it, no typing.")
+                : localized(
+                    "The camera now shows its Wi‑Fi SSID and key. Scan that screen with your phone and OpenZCine joins the camera's network for you, no typing."
+                )
         case .phoneHotspot:
             return
                 "On iPhone: Settings → Personal Hotspot → turn on Allow Others to Join. Then on the camera:"
         case .usbC:
             return tight
-                ? "Plug in the cable, allow camera access, then find your camera."
-                : "Connect the cable, confirm the camera's prompt, and allow camera access on this device when asked."
+                ? localized("Plug in the cable, allow camera access, then find your camera.")
+                : localized(
+                    "Connect the cable, confirm the camera's prompt, and allow camera access on this device when asked."
+                )
         case .wiFiNetwork:
             return tight
-                ? "Put both on the same network, then find the camera."
-                : "Nothing to join from here. Get the camera onto the same network this device is on, and it will appear in the next step."
+                ? localized("Put both on the same network, then find the camera.")
+                : localized(
+                    "Nothing to join from here. Get the camera onto the same network this device is on, and it will appear in the next step."
+                )
         case .hdmiCapture:
             return ""  // Unreachable — HDMI has no network step.
         }
@@ -266,7 +278,7 @@ enum StartupWizardContent {
                 id: camera.id, name: camera.displayName,
                 // The holder replaces "nearby" rather than joining it: on this row the question
                 // is not where the camera is, it is who has it.
-                subtitle: camera.heldByLabel ?? "\(camera.source.pairingLabel) · nearby",
+                subtitle: camera.heldByLabel ?? localized("\(camera.source.pairingLabel) · nearby"),
                 status: "", actionTitle: "", isPrimary: camera.id == selectedID)
         }
     }
@@ -410,19 +422,21 @@ struct StartupFirstPairWizardView: View {
             currentStep: steps.firstIndex(of: step) ?? 0,
             title: stepTitle, body: "", target: "Nikon Z", hint: "",
             primaryAction: primary
-                ? (step == .connectNetwork ? "Connect my camera" : "Continue") : nil,
+                ? (step == .connectNetwork ? localized("Connect my camera") : localized("Continue"))
+                : nil,
             // The operator can't leave the permissions step until the required permissions are
             // granted: the camera can't be reached without them.
             primaryActionEnabled: !isBusy
                 && (step != .permissions || permissions.allRequiredGranted),
-            backAction: model.firstPairWizardCanRetreat(from: step) ? "Back" : "Your cameras")
+            backAction: model.firstPairWizardCanRetreat(from: step)
+                ? localized("Back") : localized("Your cameras"))
         switch step {
         case .permissions, .chooseTransport:
             break
         case .prepareCamera:
             page.instructions = [
                 CameraPairingInstruction(
-                    title: "Before you connect", icon: .camera,
+                    title: localized("Before you connect"), icon: .camera,
                     lines: StartupWizardContent.preparationSteps(for: transport))
             ]
         case .connectNetwork:
@@ -442,17 +456,25 @@ struct StartupFirstPairWizardView: View {
     /// that and starts the monitor instead of listing cameras.
     private func captureDeviceStep(_ page: inout CameraPairingPresentation) {
         let supported = UVCVideoSource.isSupportedHardware
-        let ready = supported && captureDeviceName != nil
+        #if targetEnvironment(macCatalyst)
+            let ready =
+                supported && model.macCaptureDevices.contains { $0.id == model.macCaptureDeviceID }
+        #else
+            let ready = supported && captureDeviceName != nil
+        #endif
         page.body =
             "The camera isn't contacted on this path. Nothing is sent to it, so exposure, focus and record stay on the body. Connect over Wi‑Fi as well if you want to control it from here."
         page.checks = [
             CameraPairingCheck(
                 title: ready
-                    ? "Capture device ready"
-                    : supported ? "Waiting for the capture device" : "Needs an iPad",
+                    ? localized("Capture device ready")
+                    : supported
+                        ? localized("Waiting for the capture device") : localized("Needs an iPad"),
                 subtitle: captureDeviceDetail(supported: supported),
                 state: ready ? .complete : supported ? .active : .waiting,
-                stateLabel: ready ? "READY" : supported ? "WAITING" : "IPAD ONLY")
+                stateLabel: ready
+                    ? localized("READY") : supported ? localized("WAITING") : localized("IPAD ONLY")
+            )
         ]
         page.primaryAction = "Start monitoring"
         page.primaryActionEnabled = supported
@@ -463,18 +485,31 @@ struct StartupFirstPairWizardView: View {
             return
                 "iOS doesn't expose USB capture devices to apps. This path works on iPad. Use USB‑C or Wi‑Fi on this device."
         }
-        if let captureDeviceName {
-            return "\(captureDeviceName): connect the camera's HDMI output to it and start."
-        }
-        #if DEBUG
-            // The Debug-only phone experiment: without this, a phone that enumerates nothing looks
-            // identical to an iPad with the cable unplugged, and the result would be unreadable.
-            if !UVCVideoSource.isDocumentedHardware {
+        #if targetEnvironment(macCatalyst)
+            if let selected = model.macCaptureDevices.first(where: {
+                $0.id == model.macCaptureDeviceID
+            }) {
                 return
-                    "Debug build: this device isn't documented to expose USB capture devices, so it will most likely find nothing. Plug one in and see."
+                    "\(selected.name). The selected 1080p mode will be checked when capture starts."
             }
+            return
+                "Choose the attached HDMI / USB capture device below, or select it later in Operator Setup > Link."
+        #else
+            if let captureDeviceName {
+                return localized(
+                    "\(captureDeviceName): connect the camera's HDMI output to it and start.")
+            }
+            #if DEBUG
+                // The Debug-only phone experiment: without this, a phone that enumerates nothing looks
+                // identical to an iPad with the cable unplugged, and the result would be unreadable.
+                if !UVCVideoSource.isDocumentedHardware {
+                    return
+                        "Debug build: this device isn't documented to expose USB capture devices, so it will most likely find nothing. Plug one in and see."
+                }
+            #endif
+            return localized(
+                "Connect the capture device to this iPad, then the camera's HDMI output into it.")
         #endif
-        return "Connect the capture device to this iPad, then the camera's HDMI output into it."
     }
 
     /// Nearby cameras for Phone Hotspot, USB-C and the set's network: tap one to select it, then
@@ -527,21 +562,21 @@ struct StartupFirstPairWizardView: View {
         switch (step, model.firstPairTransportMethod) {
         case (.prepareCamera, .hdmiCapture):
             // The camera is half of it; the capture device is the half that has to be right.
-            return "Prepare the camera and capture device"
+            return localized("Prepare the camera and capture device")
         case (.connectNetwork, .usbC):
-            return "Connect the cable"
+            return localized("Connect the cable")
         case (.connectNetwork, .cameraAccessPoint):
-            return "Join the camera's Wi-Fi"
+            return localized("Join the camera's Wi-Fi")
         case (.connectNetwork, .phoneHotspot):
-            return "Turn on your hotspot"
+            return localized("Turn on your hotspot")
         case (.connectNetwork, .wiFiNetwork):
             // A CHECK, not a setup: the app joins nothing here and neither does the operator.
-            return "Get both on one network"
+            return localized("Get both on one network")
         case (.discoverAndPair, .hdmiCapture):
-            return "Connect the capture device"
+            return localized("Connect the capture device")
         case (.discoverAndPair, .phoneHotspot):
             // The direction is the whole point of this path: the camera joins the phone.
-            return "Wait for the camera"
+            return localized("Wait for the camera")
         default:
             return step.title
         }
@@ -557,6 +592,38 @@ struct StartupFirstPairWizardView: View {
                 .frame(maxWidth: .infinity, alignment: .topLeading)
         case .chooseTransport:
             transportCards
+        #if targetEnvironment(macCatalyst)
+            case .discoverAndPair where transport == .hdmiCapture:
+                VStack(alignment: .leading, spacing: 10) {
+                    Picker(
+                        "HDMI / USB Input",
+                        selection: Binding(
+                            get: { model.macCaptureDeviceID },
+                            set: { model.selectMacCaptureDevice($0) })
+                    ) {
+                        Text("Choose a device").tag("")
+                        ForEach(model.macCaptureDevices, id: \.id) { device in
+                            Text(device.name).tag(device.id)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    Picker(
+                        "1080p Capture Rate",
+                        selection: Binding(
+                            get: { model.macCaptureFrameRate },
+                            set: { model.selectMacCaptureFrameRate($0) })
+                    ) {
+                        Text("30 fps").tag(30)
+                        Text("60 fps").tag(60)
+                    }
+                    .pickerStyle(.segmented)
+                }
+                .padding(12)
+        #endif
+        case .discoverAndPair where transport == .wiFiNetwork:
+            // Connect by IP from the first pass (#445): the set's Wi-Fi may hide the camera.
+            NikonCameraAddressEntry()
+                .frame(maxWidth: .infinity, alignment: .leading)
         case .prepareCamera, .connectNetwork, .discoverAndPair:
             EmptyView()
         }
@@ -626,12 +693,12 @@ extension DiscoverySource {
     fileprivate var pairingLabel: String {
         switch self {
         case .bonjour, .subnetProbe, .liveness: "Wi-Fi"
-        case .manual: "Manual"
+        case .manual: localized("Manual")
         case .usb: "USB-C"
         // The holder's name is what this row is for, and it replaces the transport label: the
         // camera is on Wi-Fi either way, and that is not the fact standing between the operator
         // and a picture.
-        case .heldByAnotherDevice: "In use"
+        case .heldByAnotherDevice: localized("In use")
         }
     }
 }
@@ -742,9 +809,20 @@ struct StartupWizardTransportCard: View {
                             .font(.system(size: 11, weight: .semibold))
                             .frame(width: 14)
                         VStack(alignment: .leading, spacing: 1) {
-                            Text(option.optionTitle)
-                                .font(.system(size: 12, weight: .bold, design: .rounded))
-                                .foregroundStyle(MonitorTheme.text)
+                            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                Text(option.optionTitle)
+                                    .font(.system(size: 12, weight: .bold, design: .rounded))
+                                    .foregroundStyle(MonitorTheme.text)
+                                // OpenCine #477: "Best" on USB-C. No preselect on iOS
+                                // (`FirstPairTransportMethod.cableSight`).
+                                if let badge = option.badge {
+                                    Text(badge.uppercased())
+                                        .font(.system(size: 8.5, weight: .bold, design: .rounded))
+                                        .tracking(1.1)
+                                        .foregroundStyle(MonitorTheme.accent)
+                                        .accessibilityLabel(badge)
+                                }
+                            }
                             Text(optionCaption(option))
                                 .font(.system(size: 10, weight: .regular, design: .rounded))
                                 .foregroundStyle(MonitorTheme.muted)
@@ -768,15 +846,15 @@ struct StartupWizardTransportCard: View {
 
     private func optionCaption(_ option: NativeAppModel.FirstPairTransportMethod) -> String {
         switch option {
-        case .cameraAccessPoint: "Simplest, nothing to set up"
-        case .phoneHotspot: "Best wireless quality"
-        case .wiFiNetwork: "A set router or house Wi‑Fi"
-        case .usbC: "Full camera control"
+        case .cameraAccessPoint: localized("Simplest, nothing to set up")
+        case .phoneHotspot: localized("Best wireless quality")
+        case .wiFiNetwork: localized("A set router or house Wi‑Fi")
+        case .usbC: localized("Full camera control")
         case .hdmiCapture:
             UVCVideoSource.isDocumentedHardware
-                ? "Picture only, full quality"
+                ? localized("Picture only, full quality")
                 : (UVCVideoSource.isSupportedHardware
-                    ? "Picture only, unsupported here" : "Needs an iPad")
+                    ? localized("Picture only, unsupported here") : localized("Needs an iPad"))
         }
     }
 
@@ -809,8 +887,8 @@ struct StartupWizardTransportCard: View {
     /// One-word "why pick this" — the differentiator, not a stream-preset label.
     private var headline: String {
         switch card {
-        case .wireless: "Most freedom"
-        case .cableLink: "Most stable"
+        case .wireless: localized("Most freedom")
+        case .cableLink: localized("Most stable")
         }
     }
 
@@ -825,8 +903,8 @@ struct StartupWizardTransportCard: View {
 
     private var con: String {
         switch card {
-        case .wireless: "Heavier battery use"
-        case .cableLink: "Less freedom to move"
+        case .wireless: localized("Heavier battery use")
+        case .cableLink: localized("Less freedom to move")
         }
     }
 }

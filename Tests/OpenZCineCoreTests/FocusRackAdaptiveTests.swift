@@ -86,7 +86,8 @@ private func adaptiveContext(_ now: Double) -> FocusRackContext {
             pulses.append(try #require(action.signedPulses))
             now += commandDuration
             engine.complete(
-                runID: action.runID, commandID: try #require(action.commandID), outcome: 0, at: now)
+                runID: action.runID, commandID: try #require(action.commandID), outcome: .complete,
+                at: now)
         } else if action.kind == "readSafety" {
             let started = now
             now += 0.1
@@ -143,12 +144,12 @@ private func adaptiveEngineWithMarks(
     #expect(first.signedPulses == 192)
     engine.requestPause(at: now + 0.001)
     now += 0.02
-    engine.complete(runID: first.runID, commandID: 0, outcome: 0, at: now)
+    engine.complete(runID: first.runID, commandID: 0, outcome: .complete, at: now)
     #expect(engine.state(at: now).stepPosition == 12)
     #expect(engine.state(at: now).completedSteps == 12)
     #expect(engine.state(at: now).totalSteps == 25)
     #expect(engine.state(at: now).phase == .paused)
-    engine.complete(runID: first.runID, commandID: 0, outcome: 0, at: now)
+    engine.complete(runID: first.runID, commandID: 0, outcome: .complete, at: now)
     #expect(engine.state(at: now).stepPosition == 12)
     now += 1
     engine.observe(adaptiveContext(now), at: now)
@@ -168,7 +169,7 @@ private func adaptiveEngineWithMarks(
     try engine.run(reverse: false, at: now)
     let action = engine.nextAction(at: now)
     engine.requestStop(at: now + 0.001)
-    engine.complete(runID: action.runID, commandID: 0, outcome: 3, at: now + 0.02)
+    engine.complete(runID: action.runID, commandID: 0, outcome: .cancelledReady, at: now + 0.02)
     #expect(!engine.state(at: now + 0.02).referenceValid)
     #expect(engine.nextAction(at: now + 1).kind == "idle")
 }
@@ -203,10 +204,10 @@ private func adaptiveEngineWithMarks(
     #expect(first.signedPulses == 16)
     engine.requestPause(at: now + 0.001)
     now += 0.02
-    engine.complete(runID: first.runID, commandID: 0, outcome: 0, at: now)
+    engine.complete(runID: first.runID, commandID: 0, outcome: .complete, at: now)
     #expect(engine.state(at: now).phase == .paused)
     #expect(engine.state(at: now).stepPosition == 1)
-    engine.complete(runID: first.runID, commandID: 0, outcome: 0, at: now)
+    engine.complete(runID: first.runID, commandID: 0, outcome: .complete, at: now)
     #expect(engine.state(at: now).stepPosition == 1)
     now += 1
     engine.observe(adaptiveContext(now), at: now)
@@ -239,7 +240,8 @@ private func adaptiveEngineWithMarks(
     #expect(engine.state(at: now).stepPosition == 0)
     engine.requestStop(at: now + 0.01)
     engine.complete(
-        runID: run, commandID: try #require(first.commandID), outcome: 3, at: now + 0.02)
+        runID: run, commandID: try #require(first.commandID), outcome: .cancelledReady,
+        at: now + 0.02)
     engine.finishPreflight(runID: run, at: now + 1)
     #expect(engine.nextAction(at: now + 1).kind == "idle")
     #expect(!engine.state(at: now + 1).referenceValid)
@@ -346,7 +348,7 @@ func rackGrowingReadBudgetKeepsSafeMovementAvailable(afterFirstCommand: Bool) th
         let first = engine.nextAction(at: now)
         #expect(first.kind == "drive")
         now += 0.02
-        engine.complete(runID: first.runID, commandID: 0, outcome: 0, at: now)
+        engine.complete(runID: first.runID, commandID: 0, outcome: .complete, at: now)
     } else {
         engine.finishPreflight(runID: engine.state(at: now).runID, at: now)
     }

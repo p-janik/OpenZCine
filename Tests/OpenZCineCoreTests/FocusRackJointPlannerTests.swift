@@ -124,7 +124,8 @@ private func jointEngine(
             #expect(action.kind == "drive")
             now += 0.02
             engine.complete(
-                runID: action.runID, commandID: try #require(action.commandID), outcome: 0, at: now)
+                runID: action.runID, commandID: try #require(action.commandID), outcome: .complete,
+                at: now)
         }
         now += 0.01
         engine.observe(jointContext(now, safetyAt: now), at: now)
@@ -161,7 +162,8 @@ func rackJointEngineCompletesWithActualEvidenceAndReadGrowthThatFits(readCost: D
             pulses += command
             now += try #require(jointRackMaxima[abs(command)])
             engine.complete(
-                runID: action.runID, commandID: try #require(action.commandID), outcome: 0, at: now)
+                runID: action.runID, commandID: try #require(action.commandID), outcome: .complete,
+                at: now)
         case "readSafety":
             reads += 1
             safetyAt = now
@@ -200,7 +202,8 @@ func rackJointReadSettlementCannotUnlockUnsafeOrRetiredMovement(reason: String) 
             let pulses = try #require(action.signedPulses)
             now += try #require(jointRackMaxima[abs(pulses)])
             engine.complete(
-                runID: action.runID, commandID: try #require(action.commandID), outcome: 0, at: now)
+                runID: action.runID, commandID: try #require(action.commandID), outcome: .complete,
+                at: now)
         } else {
             now += try #require(action.waitSeconds)
         }
@@ -242,7 +245,7 @@ func rackJointGrowthOrLatenessExtendsCadenceAndKeepsKnownPosition(cause: String)
     let pulses = try #require(first.signedPulses)
     now += try #require(jointRackMaxima[abs(pulses)]) + (cause == "native" ? 0.03 : 0)
     engine.complete(
-        runID: first.runID, commandID: try #require(first.commandID), outcome: 0, at: now)
+        runID: first.runID, commandID: try #require(first.commandID), outcome: .complete, at: now)
     now = max(now, try #require(engine.nextCommandDeadline)) + (cause == "late" ? 0.25 : 0)
     engine.observe(jointContext(now, safetyAt: now), at: now)
     let position = engine.snapshot(at: now).stepPosition
@@ -280,7 +283,8 @@ func rackJointGrowthOrLatenessExtendsCadenceAndKeepsKnownPosition(cause: String)
             let pulses = try #require(action.signedPulses)
             now += try #require(maxima[abs(pulses)])
             engine.complete(
-                runID: action.runID, commandID: try #require(action.commandID), outcome: 0, at: now)
+                runID: action.runID, commandID: try #require(action.commandID), outcome: .complete,
+                at: now)
         } else if action.kind == "readSafety" {
             let step = try #require(action.commandID)
             let position = engine.snapshot(at: now).stepPosition
@@ -310,7 +314,8 @@ func rackJointGrowthOrLatenessExtendsCadenceAndKeepsKnownPosition(cause: String)
     let first = engine.nextAction(at: now)
     let oldRun = first.runID
     now += 0.0874
-    engine.complete(runID: oldRun, commandID: try #require(first.commandID), outcome: 0, at: now)
+    engine.complete(
+        runID: oldRun, commandID: try #require(first.commandID), outcome: .complete, at: now)
     engine.requestPause(at: now)
     let position = engine.snapshot(at: now).stepPosition
     now += 4
@@ -324,7 +329,7 @@ func rackJointGrowthOrLatenessExtendsCadenceAndKeepsKnownPosition(cause: String)
     #expect(engine.nextAction(at: now).kind == "drive")
     engine.requestStop(at: now)
     now += 0.0874
-    engine.complete(runID: oldRun, commandID: 1, outcome: 0, at: now)
+    engine.complete(runID: oldRun, commandID: 1, outcome: .complete, at: now)
     engine.observe(jointContext(now, safetyAt: now), at: now)
     try engine.seek(markID: "B", at: now)
     let newRun = engine.snapshot(at: now).runID
@@ -358,7 +363,8 @@ func rackJointSixSecondReplayExtendsCadenceForObservedWakeLateness(
                 delivered += pulses
                 now += try #require(maxima[abs(pulses)])
                 engine.complete(
-                    runID: action.runID, commandID: try #require(action.commandID), outcome: 0,
+                    runID: action.runID, commandID: try #require(action.commandID),
+                    outcome: .complete,
                     at: now)
             case "readSafety":
                 safetyAt = now
@@ -451,7 +457,7 @@ func rackTargetDurationExecutesBothDirectionsWithCapturedPhoneCosts(
                 now += try #require(maxima[abs(pulses)])
                 engine.complete(
                     runID: action.runID, commandID: try #require(action.commandID),
-                    outcome: 0, at: now)
+                    outcome: .complete, at: now)
             case "readSafety":
                 scheduledReads += 1
                 safetyAt = now
@@ -558,7 +564,8 @@ func rackRecordedSixteenAndFortyUnitStopsNowReachBothEndpoints(prefixCount: Int)
                     index < durations.count
                     ? durations[index] : try #require(phoneJointMaxima[abs(pulses)])
                 engine.complete(
-                    runID: run, commandID: try #require(action.commandID), outcome: 0, at: now)
+                    runID: run, commandID: try #require(action.commandID), outcome: .complete,
+                    at: now)
             case "readSafety":
                 safetyAt = now
                 now += 0.12124
@@ -610,7 +617,8 @@ func rackFreshReadThatCannotCoverOneCommandFailsWithoutRepeatingReads(readCost: 
             let pulses = try #require(action.signedPulses)
             now += try #require(maxima[abs(pulses)])
             engine.complete(
-                runID: action.runID, commandID: try #require(action.commandID), outcome: 0, at: now)
+                runID: action.runID, commandID: try #require(action.commandID), outcome: .complete,
+                at: now)
         } else {
             now += try #require(action.waitSeconds)
         }
@@ -645,7 +653,8 @@ func rackRuntimeLatencyGrowthRetainsTheFrozenFineSequenceAndCompletes(cause: Str
                 try #require(jointRackMaxima[abs(pulses)])
                 + (cause == "native" && index >= 4 ? 0.1 : 0)
             engine.complete(
-                runID: action.runID, commandID: try #require(action.commandID), outcome: 0, at: now)
+                runID: action.runID, commandID: try #require(action.commandID), outcome: .complete,
+                at: now)
         case "readSafety":
             safetyAt = now
             now += cause == "read" ? 0.3 : 0.1
@@ -686,7 +695,8 @@ func rackRuntimeLatencyGrowthRetainsTheFrozenFineSequenceAndCompletes(cause: Str
             #expect(now - safetyAt < 2)
             now += abs(pulses) == 64 ? 0.3 : 0.15
             engine.complete(
-                runID: action.runID, commandID: try #require(action.commandID), outcome: 0, at: now)
+                runID: action.runID, commandID: try #require(action.commandID), outcome: .complete,
+                at: now)
         } else if action.kind == "readSafety" {
             safetyAt = now
             now += 0.12

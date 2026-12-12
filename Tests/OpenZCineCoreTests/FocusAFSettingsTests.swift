@@ -20,8 +20,8 @@ import Testing
 
     @Test func unacquiredSubjectPermitsSetupButCannotAuthorizeRestoration() throws {
         var lease = FocusAFSettingsLease()
-        let original = FocusAFSettingsValues.target(.nativeAF)
-        try lease.requestMode(.timedRack, sessionID: "camera:1", values: original)
+        let original = FocusAFSettingsValues(mode: "AF-F", area: "Auto", subject: "Off")
+        try lease.requestTimedRack(sessionID: "camera:1", values: original)
         var observation = afObservation(original, restorationFocusSettled: false)
         var rack = FocusRackState.initial
         rack.stepPosition = nil
@@ -31,7 +31,7 @@ import Testing
         let change = try #require(pending)
         #expect(change.property == .mode && change.value == "AF-S" && !change.restoring)
         #expect(lease.allows(change, observation: observation))
-        observation.values = .target(.timedRack)
+        observation.values = .timedRack
         lease.confirm(change, sessionID: "camera:1", values: observation.values)
         _ = lease.nextChange(observation)
         lease.requestRestore()
@@ -68,21 +68,21 @@ import Testing
         return current
     }
 
-    @Test func nativeAFSetupUsesConfirmedEffectsAndRestoresOriginalsWithModeLast() throws {
+    @Test func timedSetupUsesConfirmedEffectsAndRestoresOriginalsWithModeLast() throws {
         var lease = FocusAFSettingsLease()
-        try lease.requestMode(.nativeAF, sessionID: "camera:1", values: originalAF)
+        try lease.requestTimedRack(sessionID: "camera:1", values: originalAF)
         let firstPending = lease.nextChange(afObservation(originalAF))
         let first = try #require(firstPending)
-        #expect(first.property == .subject && first.value == "Off")
+        #expect(first.property == .mode && first.value == "AF-S")
         #expect(lease.nextChange(afObservation(originalAF)) == nil)
         #expect(lease.allows(first, observation: afObservation(originalAF)))
         let afterFirst = afValues(originalAF, applying: first)
         lease.confirm(first, sessionID: "camera:1", values: afterFirst)
-        let native = completeAFSetup(&lease, values: afterFirst)
-        #expect(native == .target(.nativeAF))
+        let configured = completeAFSetup(&lease, values: afterFirst)
+        #expect(configured == .timedRack)
         #expect(!lease.needsService)
         lease.requestRestore()
-        var current = native
+        var current = configured
         var properties: [FocusAFProperty] = []
         while let change = lease.nextChange(afObservation(current)) {
             #expect(change.restoring)
@@ -96,7 +96,7 @@ import Testing
 
     @Test func automaticAFWritesRequireConfirmedStoppedRecordingAndIdleFocus() throws {
         var lease = FocusAFSettingsLease()
-        try lease.requestMode(.timedRack, sessionID: "camera:1", values: originalAF)
+        try lease.requestTimedRack(sessionID: "camera:1", values: originalAF)
         for observation in [
             afObservation(originalAF, recording: nil), afObservation(originalAF, recording: true),
             afObservation(originalAF, pending: true), afObservation(originalAF, focusIdle: false),
@@ -112,46 +112,35 @@ import Testing
         #expect(!lease.allows(first, observation: afObservation(originalAF, recording: true)))
     }
 
-    @Test func restoringSingleAutofocusStopsContinuousAFBeforeRestoringSubjectDetection() throws {
-        var lease = FocusAFSettingsLease()
-        let original = FocusAFSettingsValues(mode: "AF-S", area: "Wide-L", subject: "People")
-        try lease.requestMode(.nativeAF, sessionID: "camera:1", values: original)
-        let native = completeAFSetup(&lease, values: original)
-        lease.requestRestore()
-        let pending = lease.nextChange(afObservation(native))
-        let first = try #require(pending)
-        #expect(first.property == .mode && first.value == "AF-S")
-    }
-
     @Test func deferredAFRestorationSurvivesRecordingUntilTheCameraIsQuiescent() throws {
         var lease = FocusAFSettingsLease()
-        try lease.requestMode(.nativeAF, sessionID: "camera:1", values: originalAF)
-        let native = completeAFSetup(&lease, values: originalAF)
+        try lease.requestTimedRack(sessionID: "camera:1", values: originalAF)
+        let configured = completeAFSetup(&lease, values: originalAF)
         lease.requestRestore()
-        #expect(lease.nextChange(afObservation(native, recording: true)) == nil)
-        #expect(lease.nextChange(afObservation(native, recording: nil)) == nil)
-        #expect(lease.nextChange(afObservation(native, focusIdle: false)) == nil)
+        #expect(lease.nextChange(afObservation(configured, recording: true)) == nil)
+        #expect(lease.nextChange(afObservation(configured, recording: nil)) == nil)
+        #expect(lease.nextChange(afObservation(configured, focusIdle: false)) == nil)
         #expect(lease.restoring && lease.needsService)
-        #expect(completeAFSetup(&lease, values: native) == originalAF)
+        #expect(completeAFSetup(&lease, values: configured) == originalAF)
     }
 
     @Test func manualAFIntentPreservesSameValueAndObservedAwayAndBackChanges() throws {
         var lease = FocusAFSettingsLease()
-        try lease.requestMode(.nativeAF, sessionID: "camera:1", values: originalAF)
-        let native = completeAFSetup(&lease, values: originalAF)
+        try lease.requestTimedRack(sessionID: "camera:1", values: originalAF)
+        let configured = completeAFSetup(&lease, values: originalAF)
         lease.manualChange(.mode)
-        lease.observe(.init(mode: native.mode, area: "Single", subject: native.subject))
-        lease.observe(native)
+        lease.observe(.init(mode: configured.mode, area: "Single", subject: configured.subject))
+        lease.observe(configured)
         lease.requestRestore()
-        let restored = completeAFSetup(&lease, values: native)
-        #expect(restored.mode == "AF-F")
+        let restored = completeAFSetup(&lease, values: configured)
+        #expect(restored.mode == "AF-S")
         #expect(restored.area == "Auto")
         #expect(restored.subject == "People")
     }
 
     @Test func manualAFChangeRevokesAQueuedAdmissionAndCannotClaimOwnership() throws {
         var lease = FocusAFSettingsLease()
-        try lease.requestMode(.timedRack, sessionID: "camera:1", values: originalAF)
+        try lease.requestTimedRack(sessionID: "camera:1", values: originalAF)
         let changePending = lease.nextChange(afObservation(originalAF))
         let change = try #require(changePending)
         lease.manualChange(change.property)
@@ -165,12 +154,12 @@ import Testing
 
     @Test func explicitAFModeSelectionCanReownLatestManualValues() throws {
         var lease = FocusAFSettingsLease()
-        try lease.requestMode(.nativeAF, sessionID: "camera:1", values: originalAF)
-        let native = completeAFSetup(&lease, values: originalAF)
-        var manual = native
+        try lease.requestTimedRack(sessionID: "camera:1", values: originalAF)
+        let configured = completeAFSetup(&lease, values: originalAF)
+        var manual = configured
         manual.area = "Wide-S"
         lease.observe(manual)
-        try lease.requestMode(.timedRack, sessionID: "camera:1", values: manual)
+        try lease.requestTimedRack(sessionID: "camera:1", values: manual)
         let timed = completeAFSetup(&lease, values: manual)
         lease.requestRestore()
         let restored = completeAFSetup(&lease, values: timed)
@@ -179,18 +168,18 @@ import Testing
         #expect(restored.subject == originalAF.subject)
     }
 
-    @Test func afModeSwitchPreservesOriginalsAndMatchingSettingsNeedNoWrites() throws {
+    @Test func reselectingTimedRackPreservesOriginalsAndMatchingSettingsNeedNoWrites() throws {
         var lease = FocusAFSettingsLease()
-        try lease.requestMode(.nativeAF, sessionID: "camera:1", values: originalAF)
-        let native = completeAFSetup(&lease, values: originalAF)
-        try lease.requestMode(.timedRack, sessionID: "camera:1", values: native)
-        let timed = completeAFSetup(&lease, values: native)
+        try lease.requestTimedRack(sessionID: "camera:1", values: originalAF)
+        let configured = completeAFSetup(&lease, values: originalAF)
+        try lease.requestTimedRack(sessionID: "camera:1", values: configured)
+        let timed = completeAFSetup(&lease, values: configured)
         lease.requestRestore()
         #expect(completeAFSetup(&lease, values: timed) == originalAF)
-        try lease.requestMode(.timedRack, sessionID: "camera:1", values: .target(.timedRack))
-        #expect(lease.nextChange(afObservation(.target(.timedRack))) == nil)
+        try lease.requestTimedRack(sessionID: "camera:1", values: .timedRack)
+        #expect(lease.nextChange(afObservation(.timedRack)) == nil)
         lease.requestRestore()
-        #expect(lease.nextChange(afObservation(.target(.timedRack))) == nil)
+        #expect(lease.nextChange(afObservation(.timedRack)) == nil)
     }
 
     @Test func unknownOrUnsupportedAFOriginalsCannotBeOverwritten() {
@@ -200,7 +189,7 @@ import Testing
         ] {
             var lease = FocusAFSettingsLease()
             #expect(throws: FocusAFSettingsError.self) {
-                try lease.requestMode(.nativeAF, sessionID: "camera:1", values: values)
+                try lease.requestTimedRack(sessionID: "camera:1", values: values)
             }
             #expect(!lease.needsService)
         }
@@ -208,7 +197,7 @@ import Testing
 
     @Test func afReconnectDiscardsOldLeaseAndStaleCompletions() throws {
         var lease = FocusAFSettingsLease()
-        try lease.requestMode(.timedRack, sessionID: "camera:1", values: originalAF)
+        try lease.requestTimedRack(sessionID: "camera:1", values: originalAF)
         let changePending = lease.nextChange(afObservation(originalAF))
         let change = try #require(changePending)
         #expect(lease.nextChange(afObservation(originalAF, session: "camera:2")) == nil)
@@ -218,7 +207,7 @@ import Testing
 
     @Test func failedAFReadbackOwnsNoUnconfirmedChangeAndDoesNotRetry() throws {
         var lease = FocusAFSettingsLease()
-        try lease.requestMode(.nativeAF, sessionID: "camera:1", values: originalAF)
+        try lease.requestTimedRack(sessionID: "camera:1", values: originalAF)
         let firstPending = lease.nextChange(afObservation(originalAF))
         let first = try #require(firstPending)
         let partial = afValues(originalAF, applying: first)
@@ -231,12 +220,12 @@ import Testing
         lease.requestRestore()
         let restorePending = lease.nextChange(afObservation(partial))
         let restore = try #require(restorePending)
-        #expect(restore.property == .subject && restore.value == "People")
+        #expect(restore.property == .mode && restore.value == "AF-C")
     }
 
     @Test func closingRevokesUnsentSetupButRetainsOwnershipOfAnAlreadySentWrite() throws {
         var lease = FocusAFSettingsLease()
-        try lease.requestMode(.nativeAF, sessionID: "camera:1", values: originalAF)
+        try lease.requestTimedRack(sessionID: "camera:1", values: originalAF)
         let setupPending = lease.nextChange(afObservation(originalAF))
         let setup = try #require(setupPending)
         lease.requestRestore()
@@ -250,15 +239,15 @@ import Testing
 
     @Test func unsentAFAdmissionCanDeferWithoutLosingPendingRestoration() throws {
         var lease = FocusAFSettingsLease()
-        try lease.requestMode(.nativeAF, sessionID: "camera:1", values: originalAF)
-        let native = completeAFSetup(&lease, values: originalAF)
+        try lease.requestTimedRack(sessionID: "camera:1", values: originalAF)
+        let configured = completeAFSetup(&lease, values: originalAF)
         lease.requestRestore()
-        let restorePending = lease.nextChange(afObservation(native))
+        let restorePending = lease.nextChange(afObservation(configured))
         let restore = try #require(restorePending)
         lease.deferChange(restore)
         #expect(lease.needsService && lease.restoring && lease.pending == nil)
-        #expect(lease.nextChange(afObservation(native, recording: true)) == nil)
-        let retryPending = lease.nextChange(afObservation(native))
+        #expect(lease.nextChange(afObservation(configured, recording: true)) == nil)
+        let retryPending = lease.nextChange(afObservation(configured))
         let retry = try #require(retryPending)
         #expect(retry.id != restore.id && retry.property == restore.property)
         lease.fail(restore, message: "Retired old receipt")
@@ -267,15 +256,15 @@ import Testing
 
     @Test func closingWithoutOwnedAFWritesDoesNotBlockFocusDuringRecording() throws {
         var lease = FocusAFSettingsLease()
-        try lease.requestMode(.timedRack, sessionID: "camera:1", values: .target(.timedRack))
-        #expect(lease.nextChange(afObservation(.target(.timedRack), recording: true)) == nil)
+        try lease.requestTimedRack(sessionID: "camera:1", values: .timedRack)
+        #expect(lease.nextChange(afObservation(.timedRack, recording: true)) == nil)
         lease.requestRestore()
         #expect(!lease.needsService)
     }
 
     @Test func manualChangesWhileSetupIsDeferredAreNotOverwritten() throws {
         var lease = FocusAFSettingsLease()
-        try lease.requestMode(.nativeAF, sessionID: "camera:1", values: originalAF)
+        try lease.requestTimedRack(sessionID: "camera:1", values: originalAF)
         var manual = originalAF
         manual.area = "Single"
         #expect(lease.nextChange(afObservation(manual, recording: true)) == nil)

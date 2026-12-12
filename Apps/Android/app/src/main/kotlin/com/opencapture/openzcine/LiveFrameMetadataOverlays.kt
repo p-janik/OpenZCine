@@ -12,6 +12,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.font.FontWeight
@@ -24,6 +25,7 @@ import com.opencapture.monitorui.MonitorDeviceTilt
 import com.opencapture.monitorui.MonitorLevelOverlay
 import com.opencapture.monitorui.MonitorScopeRect
 import com.opencapture.opencine.nikon.LiveCameraLevel
+import com.opencapture.opencine.motion.LevelMode
 import com.opencapture.openzcine.settings.LocalFramingAssistConfiguration
 import com.opencapture.monitorui.MonitorLevelStyle
 import kotlin.math.roundToInt
@@ -135,16 +137,34 @@ internal fun resolveLiveLevel(
     return null
 }
 
+/**
+ * The chosen horizon or gauge, or core's bubble while the camera's lens points near plumb
+ * (OpenCine#467). Only the camera's own level shows the bubble: the phone's tilt fallback never
+ * does, so a monitor lying flat on a table keeps its horizon.
+ */
+internal fun liveLevelDisplay(
+    reading: LiveLevelReading,
+    style: MonitorLevelStyle,
+    bubble: LevelMode.Bubble?,
+): MonitorLevelDisplay = when {
+    bubble != null && reading.source == LiveLevelSource.CAMERA -> MonitorLevelDisplay.Bubble(bubble.xDeg, bubble.yDeg)
+    style == MonitorLevelStyle.HORIZON -> MonitorLevelDisplay.Horizon(reading.rollDegrees)
+    else -> MonitorLevelDisplay.Gauges(reading.rollDegrees, reading.pitchDegrees)
+}
+
 /** Accessible provenance copy that never lets debug fixtures masquerade as camera telemetry. */
 internal fun liveLevelAccessibilityDescription(
     reading: LiveLevelReading,
     style: MonitorLevelStyle,
+    /** Core's bubble is on screen in place of the chosen style (OpenCine#467). */
+    showsBubble: Boolean = false,
 ): String =
     if (reading.source == LiveLevelSource.CAMERA) {
+        val shown = if (showsBubble) "bubble" else style.title.lowercase()
         if (reading.isDebugFixture) {
-            "Debug fixture level, not camera metadata, ${style.title.lowercase()}"
+            "Debug fixture level, not camera metadata, $shown"
         } else {
-            "Camera virtual horizon, ${style.title.lowercase()}"
+            "Camera virtual horizon, $shown"
         }
     } else {
         "${reading.deviceTiltProvenance?.accessibilityLabel ?: "device tilt"} fallback, ${style.title.lowercase()}"
@@ -229,6 +249,7 @@ internal fun LiveFrameMetadataOverlay(
             if (levelEnabled) {
                 CameraLevelOverlay(
                     reading = level,
+                    bubble = presentationState.levelBubble,
                     style = configuration.levelStyle,
                     feed = feed,
                     visibleBounds = viewport,
@@ -245,6 +266,7 @@ internal fun LiveFrameMetadataOverlay(
 @Composable
 private fun CameraLevelOverlay(
     reading: LiveLevelReading?,
+    bubble: LevelMode.Bubble?,
     style: MonitorLevelStyle,
     feed: LiveOverlayRect,
     visibleBounds: LiveOverlayRect,
@@ -254,15 +276,17 @@ private fun CameraLevelOverlay(
 ) {
     if (reading == null) return
     val density = LocalDensity.current
-    val description = liveLevelAccessibilityDescription(reading, style)
+    val display = liveLevelDisplay(reading, style, bubble)
+    val description =
+        liveLevelAccessibilityDescription(reading, style, showsBubble = display is MonitorLevelDisplay.Bubble)
     Box(Modifier.fillMaxSize().clearAndSetSemantics { contentDescription = description }) {
         when (style) {
             // The shared overlay: a horizon through the picture's centre, or the two-axis gauge with
-            // roll along the bottom and pitch on the trailing side.
+            // roll along the bottom and pitch on the trailing side; either gives way to core's bubble
+            // while the lens points near plumb.
             MonitorLevelStyle.HORIZON, MonitorLevelStyle.GAUGE ->
                 MonitorLevelOverlay(
-                    display = if (style == MonitorLevelStyle.HORIZON) MonitorLevelDisplay.Horizon(reading.rollDegrees)
-                        else MonitorLevelDisplay.Gauges(reading.rollDegrees, reading.pitchDegrees),
+                    display = display,
                     feedDp =
                         MonitorScopeRect(
                             feed.left / density.density, feed.top / density.density,
@@ -274,7 +298,7 @@ private fun CameraLevelOverlay(
         }
         if (reading.source == LiveLevelSource.DEVICE_GRAVITY) {
             androidx.compose.material3.Text(
-                text = reading.deviceTiltProvenance?.visibleLabel ?: "DEVICE TILT",
+                text = reading.deviceTiltProvenance?.visibleLabel ?: stringResource(R.string.ui_device_tilt),
                 style = chromeStyle(9.5f, FontWeight.Bold, mono = true),
                 color = LiveDesign.muted,
                 modifier =
@@ -298,7 +322,7 @@ private fun DebugMetadataBadge(show: Boolean, feed: LiveOverlayRect) {
     if (!show) return
     val density = LocalDensity.current
     androidx.compose.material3.Text(
-        text = "DEBUG FIXTURE: NOT CAMERA METADATA",
+        text = stringResource(R.string.ui_debug_fixture_not_camera_metadata),
         style = chromeStyle(9.5f, FontWeight.Bold, mono = true),
         color = LiveDesign.text,
         modifier =

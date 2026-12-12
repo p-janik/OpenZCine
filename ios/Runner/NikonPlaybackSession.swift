@@ -108,7 +108,11 @@ struct NikonPlaybackTailPresentation {
         let host = NikonPlaybackHost(model: model, delivery: delivery)
         self.host = host
         presentation = .init(
-            makeFeed: { [weak model] in NikonPlaybackFeedSession(model: model) },
+            makeFeed: { [weak model] in
+                let feed = NikonPlaybackFeedSession(model: model)
+                feed.referenceCaptureEnabled = true
+                return feed
+            },
             audioSession: model.playbackAudioSession,
             samples: { host.frameSamples },
             projectEffects: { [weak model] effects in
@@ -157,7 +161,7 @@ struct NikonPlaybackTailPresentation {
             },
             rating: .init(
                 levels: [1, 2, 3, 4, 5], noticeDuration: .seconds(4),
-                unavailableMessage: "Connect the camera to rate this clip",
+                unavailableMessage: localized("Connect the camera to rate this clip"),
                 read: { [weak self] request in
                     guard request.isCurrent, let model = self?.app else { return nil }
                     return await model.mediaStarRating(for: request.record.payload)
